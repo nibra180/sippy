@@ -1018,6 +1018,58 @@ fn outgoing_call_blocks_window_close_until_backend_reports_closed(cx: &mut TestA
 }
 
 #[gpui::test]
+fn opening_settings_refreshes_audio_devices(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (workspace, cx) = fixture.open(cx);
+    for (removed, added) in [("sink.headset", "sink.usb"), ("sink.usb", "sink.bluetooth")] {
+        {
+            let mut backend = fixture.backend.lock().unwrap();
+            backend.nodes.retain(|node| node.name != removed);
+            backend.nodes.push(Node {
+                name: added.into(),
+                description: added.into(),
+                kind: NodeKind::Output,
+                is_default: false,
+            });
+        }
+        show(cx, View::Settings);
+        // settle() would refresh devices itself and hide a missing navigation request.
+        fixture
+            .session
+            .dispatch_wait(Action::WatchOutputVolume(false))
+            .unwrap();
+        workspace.update(cx, |this, cx| this.refresh(cx));
+        cx.run_until_parked();
+        workspace.read_with(cx, |this, cx| {
+            assert!(
+                this.snapshot
+                    .audio_nodes
+                    .iter()
+                    .any(|node| node.name == added)
+            );
+            assert!(
+                this.snapshot
+                    .audio_nodes
+                    .iter()
+                    .all(|node| node.name != removed)
+            );
+            for field in [0, 2] {
+                let options = audio_options(cx, &this.snapshot, field);
+                assert!(options.iter().any(|(name, _)| name == added));
+                assert!(options.iter().all(|(name, _)| name != removed));
+            }
+            assert_eq!(
+                this.snapshot.audio_config,
+                crate::storage::AudioConfig::default()
+            );
+        });
+        show(cx, View::Contacts);
+    }
+    assert!(fixture.commands("auplay").is_empty());
+    assert!(fixture.commands("ausrc").is_empty());
+}
+
+#[gpui::test]
 fn audio_click_selection_applies_each_list_and_survives_redisplay(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let (workspace, cx) = fixture.open(cx);

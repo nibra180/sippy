@@ -1800,6 +1800,64 @@ mod tests {
     }
 
     #[test]
+    fn audio_failure_after_status_line_is_not_persisted() {
+        for (field, command, device, kind) in [
+            (AudioField::Output, "auplay", "sink.new", "audio-player"),
+            (AudioField::Input, "ausrc", "source.new", "audio-source"),
+        ] {
+            let h = Harness::new();
+            let diagnostic = format!("failed to set {kind} (Input/output error [5])");
+            h.backend.lock().unwrap().responses.insert(
+                command.into(),
+                format!("switch audio device: pipewire,{device}\n{diagnostic}\n"),
+            );
+            let error = h
+                .action(Action::SetAudio {
+                    field,
+                    name: device.into(),
+                })
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(&diagnostic));
+            let snapshot = h.session.snapshot();
+            assert!(snapshot.last_error.contains(&diagnostic));
+            assert_eq!(snapshot.audio_config, AudioConfig::default());
+            assert_eq!(h.store.lock().unwrap().audio, AudioConfig::default());
+            assert!(!snapshot.ringtone_restart_required);
+            assert_eq!(h.audio_commands(), [format!("{command} pipewire,{device}")]);
+        }
+    }
+
+    #[test]
+    fn audio_rolls_back_output_when_input_reports_error_after_status_line() {
+        let (mut worker, backend, store) = worker_harness(MemoryState::default());
+        backend.lock().unwrap().responses.insert(
+            "ausrc".into(),
+            "switch audio device: pipewire,source.new\nfailed to set audio-source (Input/output error [5])\n".into(),
+        );
+        let error = worker
+            .select_audio(AudioConfig {
+                output: "sink.new".into(),
+                input: "source.new".into(),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("failed to set audio-source"));
+        assert_eq!(
+            backend.lock().unwrap().commands,
+            [
+                "reginfo",
+                "auplay pipewire,sink.new",
+                "ausrc pipewire,source.new",
+                "auplay pipewire,sink.old",
+            ]
+        );
+        assert_eq!(store.lock().unwrap().audio, AudioConfig::default());
+        assert_eq!(worker.current.audio_config, AudioConfig::default());
+        assert_eq!(worker.ringtone, "");
+        worker.stop(true).unwrap();
+    }
+
+    #[test]
     fn rollback_auplay_also_moves_a_separate_ringtone() {
         let (mut worker, backend, _) = worker_harness(MemoryState {
             audio: AudioConfig {
@@ -1857,6 +1915,71 @@ mod tests {
         );
         assert_eq!(snapshot.history[0].started_at, Some(at()));
         assert_eq!(snapshot.history[0].ended_at, Some(at()));
+    }
+
+    #[test]
+    fn failed_dial_after_status_line_does_not_commit_outgoing_state() {
+        let h = Harness::new();
+        let target = "sip:alice@192.0.2.2;transport=bogus";
+        let diagnostic = "ua_connect failed: Protocol not supported [93]";
+        h.backend
+            .lock()
+            .unwrap()
+            .responses
+            .insert("dial".into(), format!("call uri: {target}\n{diagnostic}\n"));
+        let error = h.action(Action::Dial(target.into())).unwrap_err();
+        assert!(format!("{error:#}").contains(diagnostic));
+        let snapshot = h.session.snapshot();
+        assert!(snapshot.last_error.contains(diagnostic));
+        assert_eq!(snapshot.state.call_state, domain::CallState::Idle);
+        assert_eq!(snapshot.history.len(), 1);
+        assert_eq!(snapshot.history[0].target, target);
+        assert_eq!(
+            snapshot.history[0].outcome,
+            domain::CallOutcome::NotConnected
+        );
+        assert_eq!(h.store.lock().unwrap().history, snapshot.history);
+        assert_eq!(
+            h.backend.lock().unwrap().commands,
+            ["reginfo", &format!("dial {target}")]
+        );
+    }
+
+    #[test]
+    fn successful_dial_with_error_words_in_address_remains_controllable() {
+        for target in [
+            "sip:errors@example.com",
+            "sip:failed@example.com",
+            "sip:invalid@example.com",
+            "sip:alice@error.example.com",
+        ] {
+            let h = Harness::new();
+            h.backend.lock().unwrap().responses.insert(
+                "dial".into(),
+                format!("call uri: {target}\ncall id: out-1\n"),
+            );
+            h.action(Action::Dial(target.into())).unwrap();
+            let snapshot = h.session.snapshot();
+            assert_eq!(snapshot.state.call_state, domain::CallState::Outgoing);
+            assert!(snapshot.history.is_empty());
+            h.event("CALL_ESTABLISHED", "out-1", target);
+            h.wait(|snapshot| snapshot.state.call_state == domain::CallState::Active);
+            h.action(Action::Hangup).unwrap();
+            assert!(
+                h.backend
+                    .lock()
+                    .unwrap()
+                    .commands
+                    .contains(&"hangup".into())
+            );
+            h.event("CALL_CLOSED", "out-1", target);
+            h.wait(|snapshot| snapshot.state.call_state == domain::CallState::Idle);
+            let snapshot = h.session.snapshot();
+            assert_eq!(snapshot.history.len(), 1);
+            assert_eq!(snapshot.history[0].target, target);
+            assert_eq!(snapshot.history[0].outcome, domain::CallOutcome::Connected);
+            assert!(snapshot.last_error.is_empty());
+        }
     }
 
     #[test]

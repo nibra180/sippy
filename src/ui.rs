@@ -548,6 +548,9 @@ impl Workspace {
         if (self.active == View::Phone) != (view == View::Phone) {
             self.dispatch(Action::WatchOutputVolume(view == View::Phone), cx);
         }
+        if view == View::Settings && self.active != View::Settings {
+            self.dispatch(Action::RefreshAudio, cx);
+        }
         self.active = view;
         if view == View::Account {
             self.account_cursor = 0;

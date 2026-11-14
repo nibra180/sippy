@@ -1030,9 +1030,13 @@ static REG_OK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\bOK\b)").un
 static REG_FAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?-u:\b(?:ERR|FAIL)\b)").unwrap());
 static AUDIO_FAILURE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)no such|Format should be|failed").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)^(?:no such|format should be|failed)\b").unwrap());
 static CALL_FAILURE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)command not found|no active call|not found|could not|cannot|can't|unable to|failed|error|invalid").unwrap()
+    Regex::new(concat!(
+        r"(?i)^(?:command not found|no active call|(?:call(?: \S+)? )?not found|",
+        r"could not|cannot|can't|unable to|(?:call |ua_connect |invoke )?failed|error|invalid)\b",
+    ))
+    .unwrap()
 });
 
 pub fn strip_ansi(text: &str) -> String {
@@ -1060,22 +1064,22 @@ pub fn parse_registration_output(data: &str) -> RegistrationInfo {
     }
 }
 
-fn first_line_error(data: &str, pattern: &Regex) -> String {
+fn command_response_error(data: &str, pattern: &Regex) -> String {
     let clean = strip_ansi(data);
     match clean
-        .split('\n')
+        .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| pattern.is_match(line))
     {
-        Some(line) if pattern.is_match(line) => clamp_text(line, MAX_COMMAND_ERROR),
-        _ => String::new(),
+        Some(line) => clamp_text(line, MAX_COMMAND_ERROR),
+        None => String::new(),
     }
 }
 pub fn parse_audio_command_error(data: &str) -> String {
-    first_line_error(data, &AUDIO_FAILURE)
+    command_response_error(data, &AUDIO_FAILURE)
 }
 pub fn parse_call_command_error(data: &str) -> String {
-    first_line_error(data, &CALL_FAILURE)
+    command_response_error(data, &CALL_FAILURE)
 }
 pub use caller_name as incoming_caller;
 pub use normalize_dial_target as normalize_target;
@@ -1396,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    fn reginfo_and_first_nonempty_command_line() {
+    fn reginfo_and_command_errors() {
         let info = parse_registration_output(
             "--- User Agents (1) ---\n\x1b[32msip:201@example.com OK\x1b[0m",
         );
@@ -1425,7 +1429,7 @@ mod tests {
         );
         assert_eq!(
             parse_audio_command_error("pipewire,headset\nfailed later"),
-            ""
+            "failed later"
         );
         for refusal in [
             "no active call\n",
@@ -1435,10 +1439,10 @@ mod tests {
         ] {
             assert!(!parse_call_command_error(refusal).is_empty());
         }
-        for success in ["", "\n\n", "dialing\nfailed later"] {
+        for success in ["", "\n\n", "dialing\ncall id: error-failed-invalid"] {
             assert!(parse_call_command_error(success).is_empty());
         }
-        let long = format!("failed: {}", "x".repeat(300));
+        let long = format!("status line\nfailed: {}", "x".repeat(300));
         assert_eq!(
             parse_call_command_error(&long).chars().count(),
             MAX_COMMAND_ERROR
@@ -1447,6 +1451,76 @@ mod tests {
             parse_audio_command_error(&long).chars().count(),
             MAX_COMMAND_ERROR
         );
+    }
+
+    #[test]
+    fn command_errors_are_found_after_status_lines() {
+        let call_error = "ua_connect failed: Protocol not supported [93]";
+        assert_eq!(
+            parse_call_command_error(&format!(
+                "\n\x1b[32mcall uri: sip:alice@192.0.2.2;transport=bogus\x1b[0m\r\n \r\n \x1b[31m{call_error}\x1b[0m \r\nno active call\n"
+            )),
+            call_error
+        );
+        for audio_error in [
+            "failed to set audio-player (Input/output error [5])",
+            "failed to set audio-source (Input/output error [5])",
+            "no such device for pipewire audio-player: missing",
+            "Format should be: <module>,<device>",
+        ] {
+            assert_eq!(
+                parse_audio_command_error(&format!(
+                    "\n\x1b[32mswitch audio device: pipewire,node.new\x1b[0m\r\n \r\n \x1b[31m{audio_error}\x1b[0m \r\nfailed again\n"
+                )),
+                audio_error
+            );
+        }
+    }
+
+    #[test]
+    fn audio_response_errors_do_not_match_device_names() {
+        for device in ["sink.failed", "source.failed", "failed", "no such device"] {
+            let response = format!("switch audio device: pipewire,{device}\npipewire,{device}\n");
+            assert!(
+                parse_audio_command_error(&response).is_empty(),
+                "{response:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_response_errors_match_diagnostics_not_returned_addresses() {
+        for refusal in [
+            "no active call",
+            "command not found (mute)",
+            "call out-1 not found",
+            "call not found (id=out-1)",
+            "not found",
+            "could not answer call (Invalid argument [22])",
+            "cannot find call",
+            "can't find a URI to dial to",
+            "unable to dial",
+            "call failed (Invalid argument [22])",
+            "ua_connect failed: Invalid argument [22]",
+            "invoke failed",
+            "failed: operation refused",
+            "error: operation refused",
+            "invalid mute value: x",
+        ] {
+            assert_eq!(parse_call_command_error(refusal), refusal);
+        }
+        for success in [
+            "call uri: sip:errors@example.com\ncall id: out-1\n",
+            "call uri: sip:failed@example.com\ncall id: out-1\n",
+            "call uri: sip:invalid@example.com\ncall id: out-1\n",
+            "call uri: sip:cannot@example.com\ncall id: out-1\n",
+            "call uri: sip:can't@example.com\ncall id: out-1\n",
+            "call uri: sip:alice@error.example.com\ncall id: out-1\n",
+            "\n\x1b[32mcall uri: sip:errors@example.com\x1b[0m\ncall id: out-1\n",
+            "call id: error-failed-invalid\n",
+        ] {
+            assert!(parse_call_command_error(success).is_empty(), "{success:?}");
+        }
     }
 
     #[test]
