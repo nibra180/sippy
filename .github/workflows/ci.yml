@@ -41,5 +41,10 @@ jobs:
       - name: Cache Cargo dependencies and build outputs
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
       - name: Run checks
         run: make check
