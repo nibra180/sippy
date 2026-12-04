@@ -9,35 +9,43 @@ use gpui::{
 use sippy::{
     assets::Assets,
     domain::{CallDirection, CallOutcome, HistoryEntry},
-    input,
+    fuge, input,
     platform::{Backend, BackendEvent, Node, NodeKind},
-    session::{Config, SessionHandle},
-    settings::{Language, OmarchyTheme, Preferences, Theme},
+    session::{Action, Config, SessionHandle},
+    settings::{Language, Preferences, Theme},
     storage::{AccountCredentials, Store, StoredContact},
-    ui::Workspace,
+    ui::{View, Workspace},
 };
 
 struct DemoBackend {
     incoming: bool,
+    /// The incoming call is established on the next poll, so the call screen shows a running call.
+    active: bool,
+    registered: bool,
 }
 
 impl Backend for DemoBackend {
     fn command(&mut self, command: &str, _: &str) -> Result<String> {
-        Ok(if command == "reginfo" {
+        Ok(if command == "reginfo" && self.registered {
             "User Agents (1)\n<sip:204@example.com> OK".into()
+        } else if command == "reginfo" {
+            "User Agents (0)".into()
         } else {
             String::new()
         })
     }
     fn poll_events(&mut self) -> Result<Vec<BackendEvent>> {
+        let event = |kind: &str| BackendEvent {
+            kind: kind.into(),
+            id: "demo-call".into(),
+            peer_uri: "sip:201@example.com".into(),
+            peer_display_name: "Mia Sommer".into(),
+            ..Default::default()
+        };
         if std::mem::take(&mut self.incoming) {
-            Ok(vec![BackendEvent {
-                kind: "CALL_INCOMING".into(),
-                id: "demo-call".into(),
-                peer_uri: "sip:201@example.com".into(),
-                peer_display_name: "Mia Sommer".into(),
-                ..Default::default()
-            }])
+            Ok(vec![event("CALL_INCOMING")])
+        } else if std::mem::take(&mut self.active) {
+            Ok(vec![event("CALL_ESTABLISHED")])
         } else {
             Ok(vec![])
         }
@@ -81,7 +89,26 @@ impl Backend for DemoBackend {
     }
 }
 
+/// Value after a flag such as `--theme light`.
+fn option(flag: &str) -> Option<String> {
+    let mut args = std::env::args();
+    args.find(|arg| arg == flag)?;
+    args.next()
+}
+
 fn main() -> Result<()> {
+    let theme = match option("--theme").as_deref() {
+        Some("light") => Theme::Light,
+        _ => Theme::Dark,
+    };
+    let view = match option("--view").as_deref() {
+        Some("contacts") => View::Contacts,
+        Some("account") => View::Account,
+        Some("history") => View::History,
+        Some("settings") => View::Settings,
+        Some("help") => View::Help,
+        _ => View::Phone,
+    };
     let directory = tempfile::tempdir()?;
     let store = Store::new(directory.path());
     store.ensure_config()?;
@@ -95,7 +122,7 @@ fn main() -> Result<()> {
     })?;
     store.save_preferences(&Preferences {
         language: Language::English,
-        theme: Theme::Dark,
+        theme,
     })?;
     let contacts = [
         ("Mia Sommer", "201"),
@@ -143,12 +170,24 @@ fn main() -> Result<()> {
         })
         .collect::<Vec<_>>();
     store.save_history(&history)?;
-    let incoming = std::env::args().any(|arg| arg == "--incoming");
+    let flag = |name: &str| std::env::args().any(|arg| arg == name);
+    let active = flag("--active");
+    let incoming = flag("--incoming") || active;
+    let registered = !flag("--unregistered");
     let session = Arc::new(SessionHandle::start_with_factory(
         Config::new(directory.path()),
-        Box::new(move |_| Ok(Box::new(DemoBackend { incoming }))),
+        Box::new(move |_| {
+            Ok(Box::new(DemoBackend {
+                incoming,
+                active,
+                registered,
+            }))
+        }),
         Box::new(move || now),
     )?);
+    if flag("--dnd") {
+        session.dispatch(Action::ToggleDnd)?;
+    }
     let shutdown = session.clone();
     let interrupted = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, interrupted.clone())?;
@@ -156,7 +195,7 @@ fn main() -> Result<()> {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             input::init(cx);
-            cx.set_global(OmarchyTheme::new(None));
+            fuge::register_fonts(cx).expect("register Inter");
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -179,6 +218,7 @@ fn main() -> Result<()> {
                     cx.new(|cx| {
                         let mut workspace = Workspace::new(session, interrupted, window, cx);
                         workspace.load_settings(store, cx);
+                        workspace.change_view(view, window, cx);
                         workspace
                     })
                 },

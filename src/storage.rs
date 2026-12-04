@@ -1164,11 +1164,12 @@ mod tests {
                     theme: Theme::Light,
                 },
             ),
+            // The removed Omarchy theme falls back to Dark.
             (
                 r#"{"theme":"omarchy"}"#,
                 Preferences {
                     language: Language::English,
-                    theme: Theme::Omarchy,
+                    theme: Theme::Dark,
                 },
             ),
         ] {
@@ -1203,7 +1204,7 @@ mod tests {
         let (_temp, store) = store();
         let path = store.paths.dir.join("gosiptea-settings.json");
         for language in [Language::English, Language::German] {
-            for theme in [Theme::Dark, Theme::Light, Theme::Omarchy] {
+            for theme in [Theme::Dark, Theme::Light] {
                 let preferences = Preferences { language, theme };
                 store.save_preferences(&preferences).unwrap();
                 assert_eq!(
@@ -1224,7 +1225,6 @@ mod tests {
                     match theme {
                         Theme::Dark => "dark",
                         Theme::Light => "light",
-                        Theme::Omarchy => "omarchy",
                     }
                 );
                 assert_eq!(mode(&path), 0o600);

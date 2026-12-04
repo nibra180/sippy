@@ -10,15 +10,19 @@ use std::{
 
 use chrono::{DateTime, Datelike, Local, Utc};
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Empty, Entity, FocusHandle, Focusable, KeyDownEvent,
-    Keystroke, Modifiers, MouseButton, Pixels, ScrollHandle, SharedString, Stateful, Subscription,
-    Svg, Task, Timer, Window, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px,
-    relative, rgb, rgba, svg,
+    AnyElement, App, Bounds, Context, Div, Empty, Entity, FocusHandle, Focusable, Hsla,
+    KeyDownEvent, Keystroke, Modifiers, MouseButton, Pixels, ScrollHandle, SharedString, Stateful,
+    Subscription, Task, Timer, Window, canvas, div, img, prelude::*, px, relative,
 };
 
 use crate::{
     domain::{
         self, CallDirection, CallOutcome, CallState, Contact, HistoryEntry, RegistrationState,
+    },
+    fuge::{
+        self, GAP, NAV_W, PAD, Palette, icons,
+        type_::{self, Typeset},
+        ui::{self, BtnKind, Tone},
     },
     input::{InputEvent, TextInput},
     platform::NodeKind,
@@ -26,14 +30,15 @@ use crate::{
     storage::{AccountCredentials, MAX_CONTACT_NAME, MAX_FIELD_LENGTH},
 };
 
-use crate::settings::{
-    Language, Preferences, Theme, omarchy_available, palette, preferences, reload_omarchy_theme, tr,
-};
+use crate::settings::{Language, Preferences, Theme, palette, preferences, tr};
 use crate::storage::Store;
+
 /// Five-percent steps on the wpctl scale.
 const VOLUME_STEPS: i32 = 20;
 const VOLUME_HOLD: Duration = Duration::from_secs(1);
 const VOLUME_KNOB: f32 = 16.;
+/// Content padding of the active view in the wide layout.
+const PANE_PAD: f32 = 24.;
 /// The dial field and the volume control share this width, so their edges line up.
 const PHONE_COLUMN_WIDTH: f32 = 360.;
 /// Only the tail of a long DTMF sequence stays visible above the keypad.
@@ -105,6 +110,16 @@ impl View {
         Self::History,
         Self::Settings,
     ];
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Phone => icons::PHONE,
+            Self::Contacts => icons::BOOK_USER,
+            Self::Account => icons::USER_ROUND,
+            Self::History => icons::HISTORY,
+            Self::Settings => icons::SETTINGS,
+            Self::Help => icons::CIRCLE_HELP,
+        }
+    }
     fn name(self) -> &'static str {
         match self {
             Self::Phone => "Phone",
@@ -176,11 +191,14 @@ impl Workspace {
                 false,
                 cx,
             )
+            .large()
         });
         let search = cx.new(|cx| TextInput::new("Search contacts", MAX_FIELD_LENGTH, false, cx));
-        let contact_name = cx.new(|cx| TextInput::new("Display name", MAX_CONTACT_NAME, false, cx));
-        let contact_uri =
-            cx.new(|cx| TextInput::new("sip:user@example.com", MAX_FIELD_LENGTH, false, cx));
+        let contact_name =
+            cx.new(|cx| TextInput::new("Display name", MAX_CONTACT_NAME, false, cx).on_card());
+        let contact_uri = cx.new(|cx| {
+            TextInput::new("sip:user@example.com", MAX_FIELD_LENGTH, false, cx).on_card()
+        });
         let placeholders = [
             "pbx.example.com",
             "Extension",
@@ -192,7 +210,7 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(i, placeholder)| {
-                cx.new(|cx| TextInput::new(*placeholder, MAX_FIELD_LENGTH, i == 4, cx))
+                cx.new(|cx| TextInput::new(*placeholder, MAX_FIELD_LENGTH, i == 4, cx).on_card())
             })
             .collect();
         let mut subscriptions = Vec::new();
@@ -232,14 +250,11 @@ impl Workspace {
             .unwrap_or(true)
         });
         let poll = cx.spawn(async move |this, cx| {
-            for tick in 1u32.. {
+            loop {
                 Timer::after(Duration::from_millis(100)).await;
                 if this
                     .update(cx, |this, cx| {
                         this.refresh(cx);
-                        if tick % 10 == 0 {
-                            this.reload_omarchy(cx);
-                        }
                         if interrupted.load(Ordering::Relaxed) || !this.snapshot.running {
                             cx.quit();
                         }
@@ -299,14 +314,7 @@ impl Workspace {
             Err(error) => self.settings_error = format!("{error:#}"),
         }
         self.settings_store = Some(store);
-        self.reload_omarchy(cx);
         self.refresh_settings(cx);
-    }
-
-    fn reload_omarchy(&self, cx: &mut Context<Self>) {
-        if preferences(cx).theme == Theme::Omarchy && reload_omarchy_theme(cx) {
-            self.refresh_settings(cx);
-        }
     }
 
     fn refresh_settings(&self, cx: &mut Context<Self>) {
@@ -326,7 +334,6 @@ impl Workspace {
 
     fn change_settings(&mut self, settings: Preferences, cx: &mut Context<Self>) {
         cx.set_global(settings);
-        self.reload_omarchy(cx);
         self.settings_error = self
             .settings_store
             .as_ref()
@@ -337,95 +344,67 @@ impl Workspace {
     }
 
     fn settings_view(&self, cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx);
         let settings = preferences(cx);
-        // Without Omarchy the option would look like Dark; a saved choice stays visible.
-        let omarchy = omarchy_available(cx) || settings.theme == Theme::Omarchy;
+        let choice = |id: &'static str, label: &'static str, value: Preferences| {
+            ui::segment(p, id, tr(cx, label), value == settings)
+                .debug_selector(|| id.to_owned())
+                .on_click(cx.listener(move |this, _, _, cx| this.change_settings(value, cx)))
+        };
+        let language = ui::segments(p, p.raised)
+            .child(choice(
+                "language-en",
+                "English",
+                Preferences {
+                    language: Language::English,
+                    ..settings
+                },
+            ))
+            .child(choice(
+                "language-de",
+                "German",
+                Preferences {
+                    language: Language::German,
+                    ..settings
+                },
+            ));
+        let theme = ui::segments(p, p.raised)
+            .child(choice(
+                "theme-dark",
+                "Dark",
+                Preferences {
+                    theme: Theme::Dark,
+                    ..settings
+                },
+            ))
+            .child(choice(
+                "theme-light",
+                "Light",
+                Preferences {
+                    theme: Theme::Light,
+                    ..settings
+                },
+            ));
         // Unlike column(), no full height, so the audio lists extend the scroll area.
-        let mut pane = div().flex().flex_col().gap_3();
-        for (title, choices) in [
-            (
-                "Language",
-                vec![
-                    (
-                        "language-en",
-                        "English",
-                        Preferences {
-                            language: Language::English,
-                            ..settings
-                        },
-                    ),
-                    (
-                        "language-de",
-                        "German",
-                        Preferences {
-                            language: Language::German,
-                            ..settings
-                        },
-                    ),
-                ],
-            ),
-            (
-                "Theme",
-                vec![
-                    (
-                        "theme-dark",
-                        "Dark",
-                        Preferences {
-                            theme: Theme::Dark,
-                            ..settings
-                        },
-                    ),
-                    (
-                        "theme-light",
-                        "Light",
-                        Preferences {
-                            theme: Theme::Light,
-                            ..settings
-                        },
-                    ),
-                ]
-                .into_iter()
-                .chain(omarchy.then_some((
-                    "theme-omarchy",
-                    "Omarchy",
-                    Preferences {
-                        theme: Theme::Omarchy,
-                        ..settings
-                    },
-                )))
-                .collect(),
-            ),
-        ] {
-            pane = pane
-                .child(div().child(tr(cx, title)))
-                .child(div().flex().gap_2().children(choices.into_iter().map(
-                    |(id, label, value)| {
-                        button(
-                            cx,
-                            id,
-                            format!(
-                                "{}{}",
-                                if value == settings { "✓ " } else { "" },
-                                tr(cx, label)
-                            ),
-                            if value == settings {
-                                palette(cx).accent
-                            } else {
-                                palette(cx).text
-                            },
-                        )
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.change_settings(value, cx)),
-                        )
-                    },
-                )));
-        }
-        pane.child(self.audio_devices(cx))
+        page()
             .child(
-                div()
-                    .text_color(rgb(palette(cx).muted))
-                    .child(tr(cx, "Changes are saved automatically.")),
+                ui::settings_card(p)
+                    .child(ui::setting(
+                        p,
+                        "setting-language",
+                        tr(cx, "Language"),
+                        None,
+                        language,
+                    ))
+                    .child(ui::setting_after(
+                        p,
+                        "setting-theme",
+                        tr(cx, "Theme"),
+                        None,
+                        theme,
+                    )),
             )
+            .child(self.audio_devices(cx))
             .into_any_element()
     }
 
@@ -529,7 +508,8 @@ impl Workspace {
         domain::filter_contacts(&self.snapshot.contacts, self.search.read(cx).value())
     }
 
-    fn change_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens a view and moves the focus like a click on its entry in the navigation.
+    pub fn change_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         self.set_view(view, cx);
         self.focus_default(window, cx);
     }
@@ -787,166 +767,151 @@ impl Workspace {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap_2()
-            .px_4()
-            .py_1()
-            .bg(rgb(palette(cx).panel))
+            .gap(px(8.))
+            .px(px(PAD))
+            .py(px(4.))
             .child(self.sippy_figure(48.))
-            .child(div().debug_selector(|| "sippy-name".into()).child("Sippy"))
+            .child(
+                div()
+                    .debug_selector(|| "sippy-name".into())
+                    .type_(type_::LG)
+                    .text_color(palette(cx).text)
+                    .child("Sippy"),
+            )
             .into_any_element()
     }
 
     fn navigation(&self, compact: bool, cx: &Context<Self>) -> AnyElement {
-        let mut navigation = div()
-            .flex()
-            .gap_1()
-            .p_2()
-            .bg(rgb(palette(cx).panel))
-            .border_color(rgb(palette(cx).border));
-        if compact {
-            navigation = navigation.flex_row().flex_wrap().border_b_1();
+        let p = palette(cx);
+        let navigation = div().flex().gap(px(4.)).flex_shrink_0();
+        let navigation = if compact {
+            navigation
+                .flex_row()
+                .flex_wrap()
+                .gap(px(2.))
+                .px(px(8.))
+                .pb(px(8.))
         } else {
-            navigation = navigation
+            navigation
                 .flex_col()
-                .w(px(190.))
+                .w(px(NAV_W))
                 .h_full()
-                .border_r_1()
+                .p(px(GAP))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .px_3()
-                        .py_4()
+                        .px(px(10.))
+                        .py(px(PAD))
                         .child(self.sippy_figure(64.)),
-                );
-        }
+                )
+        };
         navigation
             .children(View::ALL.iter().enumerate().map(|(i, view)| {
                 let view = *view;
-                div()
-                    .id(("view", i))
-                    .debug_selector(|| format!("view-{i}"))
-                    .px_3()
-                    .py_2()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(if self.active == view {
-                        palette(cx).selection
-                    } else {
-                        palette(cx).panel
-                    }))
-                    .text_color(rgb(if self.active == view {
-                        palette(cx).accent
-                    } else {
-                        palette(cx).muted
-                    }))
-                    .hover(|style| style.bg(rgb(palette(cx).hover)))
-                    .child(tr(cx, view.name()))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.change_view(view, window, cx)),
-                    )
+                ui::nav_item(
+                    p,
+                    ("view", i),
+                    view.icon(),
+                    tr(cx, view.name()),
+                    self.active == view,
+                )
+                .debug_selector(|| format!("view-{i}"))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.change_view(view, window, cx)),
+                )
             }))
             .when(!compact, |navigation| navigation.child(div().flex_1()))
             .child(
-                div()
-                    .id("view-help")
-                    .debug_selector(|| "view-help".into())
-                    .when(compact, |item| item.ml_auto())
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .py_2()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .bg(rgb(if self.active == View::Help {
-                        palette(cx).selection
-                    } else {
-                        palette(cx).panel
-                    }))
-                    .hover(|style| style.bg(rgb(palette(cx).hover)))
-                    .child(icon(
-                        "icons/help.svg",
-                        20.,
-                        if self.active == View::Help {
-                            palette(cx).accent
-                        } else {
-                            palette(cx).muted
-                        },
-                    ))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.change_view(View::Help, window, cx)),
-                    ),
+                // Compact: the icon alone, at the right end of the row.
+                ui::nav_item(
+                    p,
+                    "view-help",
+                    View::Help.icon(),
+                    if compact { "" } else { tr(cx, "Help") },
+                    self.active == View::Help,
+                )
+                .debug_selector(|| "view-help".into())
+                .when(compact, |item| item.ml_auto())
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.change_view(View::Help, window, cx)),
+                ),
             )
             .into_any_element()
     }
 
     fn help_view(&self, cx: &Context<Self>) -> AnyElement {
-        column()
+        let p = palette(cx);
+        page()
             .children(SHORTCUTS.iter().map(|(title, rows)| {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .mb_3()
-                    .child(div().child(tr(cx, title)))
-                    .children(rows.iter().map(|(keys, description)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(
-                                div().w(px(160.)).flex_shrink_0().flex().child(
+                    .gap(px(GAP))
+                    .child(ui::section_title(p, tr(cx, title)))
+                    .child(ui::settings_card(p).children(rows.iter().enumerate().map(
+                        |(i, (keys, description))| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(GAP))
+                                .min_h(px(44.))
+                                .py(px(8.))
+                                .when(i > 0, |row| row.border_t_1().border_color(p.line))
+                                .child(
                                     div()
-                                        .px_2()
-                                        .rounded_sm()
-                                        .border_1()
-                                        .border_color(rgb(palette(cx).border))
-                                        .bg(rgb(palette(cx).panel))
-                                        .child(tr(cx, keys)),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(rgb(palette(cx).muted))
-                                    .child(tr(cx, description)),
-                            )
-                    }))
+                                        .w(px(176.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .child(ui::tag(p, tr(cx, keys))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .type_(type_::SM)
+                                        .text_color(p.muted)
+                                        .child(tr(cx, description)),
+                                )
+                        },
+                    )))
             }))
             .into_any_element()
     }
 
     fn phone(&self, cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx);
         let state = &self.snapshot.state;
         if state.call_state != CallState::Idle {
             return self.call_screen(cx);
         }
         let dnd = self.toggle(
             "dnd",
-            "icons/do_not_disturb_on.svg",
+            icons::BELL_OFF,
             "DND",
             state.dnd,
             true,
             |this, cx| this.dispatch(Action::ToggleDnd, cx),
             cx,
         );
-        let call = pressable(circle("dial".into(), 64., palette(cx).good))
-            .child(icon("icons/call.svg", 28., palette(cx).panel))
-            .on_click(cx.listener(|this, _, window, cx| {
+        let call = round(p, "dial", 64., Round::Primary, icons::PHONE, 28.).on_click(cx.listener(
+            |this, _, window, cx| {
                 if this.dial.read(cx).value().trim().is_empty() {
                     this.focus_input(Field::Dial, window, cx);
                 } else {
                     window.focus(&this.focus);
                     this.dial_number(cx);
                 }
-            }));
-        let backspace = pressable(circle("dial-backspace".into(), 56., palette(cx).background))
-            .child(icon("icons/backspace.svg", 24., palette(cx).muted))
-            .on_click(cx.listener(|this, _, window, cx| {
+            },
+        ));
+        let backspace = round(p, "dial-backspace", 56., Round::Ghost, icons::DELETE, 24.).on_click(
+            cx.listener(|this, _, window, cx| {
                 this.focus_input(Field::Dial, window, cx);
                 this.dial.update(cx, |input, cx| input.delete_backward(cx));
-            }));
+            }),
+        );
+        // The footer and the mascot show the registration. Only a failure has a reason worth reading.
+        let failed = state.registration == RegistrationState::Failed;
         div()
             .flex()
             .flex_col()
@@ -955,22 +920,26 @@ impl Workspace {
             .gap_6()
             .size_full()
             .min_h(px(420.))
-            .pt_8()
+            .pt_4()
             .pb_4()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_3()
+                    .gap(px(GAP))
                     .w_full()
-                    .child(
-                        div()
-                            .max_w_full()
-                            .truncate()
-                            .text_color(rgb(registration_color(cx, &self.snapshot)))
-                            .child(registration_text(cx, &self.snapshot)),
-                    )
+                    .when(failed, |top| {
+                        top.child(
+                            ui::pill(
+                                p,
+                                registration_tone(&self.snapshot),
+                                p.raised,
+                                registration_text(cx, &self.snapshot),
+                            )
+                            .max_w_full(),
+                        )
+                    })
                     .child(
                         div()
                             .debug_selector(|| "input-Dial".into())
@@ -986,7 +955,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_10()
+                    .gap_8()
                     .child(keypad_grid("dialpad", cx, |this, digit, window, cx| {
                         this.focus_input(Field::Dial, window, cx);
                         this.dial
@@ -1009,25 +978,33 @@ impl Workspace {
     }
 
     fn call_screen(&self, cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx);
         let state = &self.snapshot.state;
         let name = display_peer(cx, &state.peer);
         let address = domain::peer_display(&state.call_target);
-        let (status, status_color) = call_status(cx, &self.snapshot);
+        let (status, tone) = call_status(cx, &self.snapshot);
         let caller = div()
             .flex()
             .flex_col()
             .items_center()
-            .gap_3()
+            .gap(px(GAP))
             .w_full()
-            .child(div().text_color(rgb(status_color)).child(status))
-            .child(avatar(cx, &name))
-            .child(div().max_w_full().truncate().text_3xl().child(name.clone()))
+            .child(ui::pill(p, tone, p.raised, status))
+            .child(avatar(p, &name))
+            .child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .type_(type_::XXL)
+                    .child(name.clone()),
+            )
             .when(!address.is_empty() && address != name, |caller| {
                 caller.child(
                     div()
                         .max_w_full()
                         .truncate()
-                        .text_color(rgb(palette(cx).muted))
+                        .type_(type_::SM)
+                        .text_color(p.muted)
                         .child(address),
                 )
             });
@@ -1038,8 +1015,7 @@ impl Workspace {
         };
         let hangup = labeled(
             cx,
-            pressable(circle("hangup".into(), 64., palette(cx).error))
-                .child(icon("icons/call_end.svg", 28., palette(cx).panel))
+            round(p, "hangup", 64., Round::Danger, icons::PHONE_OFF, 28.)
                 .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::Hangup, cx))),
             "",
         );
@@ -1048,15 +1024,13 @@ impl Workspace {
             CallState::Incoming => actions
                 .child(labeled(
                     cx,
-                    pressable(circle("reject".into(), 64., palette(cx).error))
-                        .child(icon("icons/call_end.svg", 28., palette(cx).panel))
+                    round(p, "reject", 64., Round::Danger, icons::PHONE_OFF, 28.)
                         .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::Reject, cx))),
                     "Decline",
                 ))
                 .child(labeled(
                     cx,
-                    pressable(circle("answer".into(), 64., palette(cx).good))
-                        .child(icon("icons/call.svg", 28., palette(cx).panel))
+                    round(p, "answer", 64., Round::Primary, icons::PHONE, 28.)
                         .on_click(cx.listener(|this, _, _, cx| this.dispatch(Action::Answer, cx))),
                     "Answer",
                 )),
@@ -1066,12 +1040,12 @@ impl Workspace {
                 .child(div().size(px(56.)))
                 .child(hangup)
                 .child(
-                    pressable(circle("keypad-hide".into(), 56., palette(cx).background))
-                        .child(icon("icons/keyboard_hide.svg", 24., palette(cx).muted))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    round(p, "keypad-hide", 56., Round::Key, icons::CHEVRON_DOWN, 24.).on_click(
+                        cx.listener(|this, _, _, cx| {
                             this.keypad_open = false;
                             cx.notify();
-                        })),
+                        }),
+                    ),
                 ),
             _ => actions.child(hangup),
         };
@@ -1085,7 +1059,7 @@ impl Workspace {
             .gap_6()
             .size_full()
             .min_h(px(420.))
-            .pt_8()
+            .pt_4()
             .pb_4()
             .child(caller)
             .child(
@@ -1093,7 +1067,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap_10()
+                    .gap_8()
                     .child(middle)
                     .child(actions)
                     .child(self.volume_control(cx)),
@@ -1111,7 +1085,7 @@ impl Workspace {
             .gap_6()
             .child(self.toggle(
                 "mute",
-                "icons/mic_off.svg",
+                icons::MIC_OFF,
                 "Mute",
                 state.muted,
                 !hold,
@@ -1120,7 +1094,7 @@ impl Workspace {
             ))
             .child(self.toggle(
                 "keypad",
-                "icons/dialpad.svg",
+                icons::GRIP,
                 "Keypad",
                 false,
                 !hold,
@@ -1132,7 +1106,7 @@ impl Workspace {
             ))
             .child(self.toggle(
                 "hold",
-                "icons/pause.svg",
+                icons::PAUSE,
                 "Hold",
                 hold,
                 true,
@@ -1141,7 +1115,7 @@ impl Workspace {
             ))
             .child(self.toggle(
                 "dnd",
-                "icons/do_not_disturb_on.svg",
+                icons::BELL_OFF,
                 "DND",
                 state.dnd,
                 true,
@@ -1155,30 +1129,19 @@ impl Workspace {
     fn toggle(
         &self,
         id: &'static str,
-        path: &'static str,
+        glyph: &'static str,
         label: &'static str,
         active: bool,
         enabled: bool,
         handler: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
     ) -> Div {
-        let (bg, fg) = if active {
-            (palette(cx).accent, palette(cx).panel)
-        } else {
-            (palette(cx).panel, palette(cx).text)
-        };
-        let button = circle(id.into(), 56., bg)
-            .border_1()
-            .border_color(rgb(if active {
-                palette(cx).accent
-            } else {
-                palette(cx).border
-            }))
-            .child(icon(path, 24., fg));
+        let kind = if active { Round::Active } else { Round::Key };
+        let button = round_with(palette(cx), id, 56., kind, glyph, 24., enabled);
         let button = if enabled {
-            pressable(button).on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
+            button.on_click(cx.listener(move |this, _, _, cx| handler(this, cx)))
         } else {
-            button.opacity(0.4)
+            button
         };
         labeled(cx, button, label)
     }
@@ -1192,8 +1155,8 @@ impl Workspace {
             .child(
                 div()
                     .debug_selector(|| "dtmf-digits".into())
-                    .h(px(32.))
-                    .text_2xl()
+                    .h(px(36.))
+                    .type_(type_::XXL)
                     .child(self.dtmf_digits.clone()),
             )
             .child(keypad_grid("dtmf", cx, |this, digit, _, cx| {
@@ -1203,45 +1166,47 @@ impl Workspace {
     }
 
     fn call_banner(&self, cx: &Context<Self>) -> AnyElement {
-        let (status, color) = call_status(cx, &self.snapshot);
-        div()
-            .id("call-banner")
-            .debug_selector(|| "call-banner".into())
-            .flex()
-            .items_center()
-            .gap_3()
-            .mb_4()
-            .px_4()
-            .py_2()
-            .rounded_full()
-            .cursor_pointer()
-            .bg(rgb(color))
-            .text_color(rgb(palette(cx).panel))
-            .hover(|style| style.opacity(0.9))
-            .child(div().flex_shrink_0().child(status))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(display_peer(cx, &self.snapshot.state.peer)),
-            )
-            .child(div().flex_shrink_0().child(tr(cx, "Return to call")))
-            .on_click(cx.listener(|this, _, window, cx| this.change_view(View::Phone, window, cx)))
-            .into_any_element()
+        let (status, tone) = call_status(cx, &self.snapshot);
+        ui::banner(
+            palette(cx),
+            tone,
+            div()
+                .flex()
+                .items_center()
+                .gap(px(GAP))
+                .child(div().flex_shrink_0().child(status))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(display_peer(cx, &self.snapshot.state.peer)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .type_(type_::SM_MEDIUM)
+                        .child(tr(cx, "Return to call")),
+                ),
+        )
+        .id("call-banner")
+        .debug_selector(|| "call-banner".into())
+        .mb(px(GAP))
+        .cursor_pointer()
+        .hover(|style| style.opacity(0.85))
+        .on_click(cx.listener(|this, _, window, cx| this.change_view(View::Phone, window, cx)))
+        .into_any_element()
     }
 
     fn contacts_view(&self, cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx);
         if self.adding_contact {
             return column()
-                .child(heading(cx, "Add contact"))
-                .child(input_row(cx, "Name", self.contact_name.clone()))
-                .child(input_row(cx, "SIP address", self.contact_uri.clone()))
+                .child(ui::section_title(p, tr(cx, "Add contact")))
                 .child(
-                    div()
-                        .mt_3()
-                        .text_color(rgb(palette(cx).muted))
-                        .child(tr(cx, "Enter saves from the address field. Esc cancels.")),
+                    ui::card(p)
+                        .child(input_row(cx, "Name", self.contact_name.clone()))
+                        .child(input_row(cx, "SIP address", self.contact_uri.clone())),
                 )
                 .child(
                     div()
@@ -1251,50 +1216,67 @@ impl Workspace {
                             button(
                                 cx,
                                 "save-contact",
+                                None,
                                 tr(cx, "Save contact"),
-                                palette(cx).accent,
+                                BtnKind::Primary,
+                                p.card,
                             )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.save_contact(window, cx)),
                             ),
                         )
                         .child(
-                            button(cx, "cancel-contact", tr(cx, "Cancel"), palette(cx).text)
-                                .on_click(cx.listener(|this, _, window, cx| {
+                            button(
+                                cx,
+                                "cancel-contact",
+                                None,
+                                tr(cx, "Cancel"),
+                                BtnKind::Normal,
+                                p.card,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
                                     this.adding_contact = false;
                                     window.focus(&this.focus);
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         ),
                 )
                 .into_any_element();
         }
         let contacts = self.contacts(cx);
         let empty = contacts.is_empty();
-        let mut pane =
-            column()
+        let mut pane = column().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
                 .child(
                     div()
                         .debug_selector(|| "input-Search".into())
+                        .flex_1()
+                        .min_w_0()
                         .child(self.search.clone()),
                 )
-                .child(div().flex().gap_2().mt_2().child(
-                    button(cx, "add-contact", tr(cx, "Add"), palette(cx).accent).on_click(
-                        cx.listener(|this, _, window, cx| this.begin_contact(window, cx)),
-                    ),
-                ));
+                .child(
+                    button(
+                        cx,
+                        "add-contact",
+                        Some(icons::PLUS),
+                        tr(cx, "Add"),
+                        BtnKind::Primary,
+                        p.card,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.begin_contact(window, cx))),
+                ),
+        );
         if empty {
-            pane = pane.child(
-                div()
-                    .mt_4()
-                    .text_color(rgb(palette(cx).muted))
-                    .child(tr(cx, "No matching contacts.")),
-            );
+            pane = pane.child(ui::empty(p, tr(cx, "No matching contacts.")));
         }
         pane.child(
             div()
                 .id("contact-list")
-                .mt_3()
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -1309,7 +1291,7 @@ impl Workspace {
                     let uri = domain::clamp_text(&contact.uri, MAX_FIELD_LENGTH);
                     let dial_uri = contact.uri.clone();
                     let remove_uri = contact.uri.clone();
-                    row(cx, ("contact", i), self.contact_cursor == i)
+                    row(p, ("contact", i), self.contact_cursor == i)
                         .child(
                             div()
                                 .flex_1()
@@ -1321,8 +1303,8 @@ impl Workspace {
                                     text.child(
                                         div()
                                             .truncate()
-                                            .text_xs()
-                                            .text_color(rgb(palette(cx).muted))
+                                            .type_(type_::XS)
+                                            .text_color(p.muted)
                                             .child(uri),
                                     )
                                 }),
@@ -1332,12 +1314,11 @@ impl Workspace {
                                 .flex()
                                 .flex_shrink_0()
                                 .items_center()
-                                .gap_1()
                                 .child(
                                     icon_button(
+                                        p,
                                         format!("contact-dial-{i}").into(),
-                                        "icons/call.svg",
-                                        palette(cx).good,
+                                        icons::PHONE,
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
@@ -1347,9 +1328,9 @@ impl Workspace {
                                 )
                                 .child(
                                     icon_button(
+                                        p,
                                         format!("contact-remove-{i}").into(),
-                                        "icons/delete.svg",
-                                        palette(cx).error,
+                                        icons::TRASH,
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
@@ -1372,37 +1353,29 @@ impl Workspace {
     }
 
     fn audio_devices(&self, cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx);
         let mut pane = div()
             .flex()
             .flex_col()
-            .gap_3()
-            .child(div().child(tr(cx, "Audio")));
+            .gap(px(GAP))
+            .child(ui::section_title(p, tr(cx, "Audio")));
         if self.snapshot.ringtone_restart_required {
-            pane = pane.child(div().text_color(rgb(palette(cx).warning)).child(tr(
-                cx,
-                "Restart Sippy to ring on the selected ringtone output.",
-            )));
+            pane = pane.child(ui::banner(
+                p,
+                Tone::Warn,
+                tr(cx, "Restart Sippy to ring on the selected ringtone output."),
+            ));
         }
         for (field, title) in ["Output", "Input", "Ringtone"].into_iter().enumerate() {
             let selected = audio_selection(&self.snapshot, field);
             pane = pane.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .h(px(160.))
-                    .border_1()
-                    .border_color(rgb(palette(cx).border))
-                    .rounded_sm()
-                    .p_2()
-                    .gap_1()
+                ui::card(p)
+                    .max_h(px(200.))
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .text_color(rgb(if field == self.audio_field {
-                                palette(cx).accent
-                            } else {
-                                palette(cx).text
-                            }))
-                            .child(tr(cx, title)),
+                        ui::label(p, tr(cx, title)).when(field == self.audio_field, |label| {
+                            label.text_color(p.accent)
+                        }),
                     )
                     .child(
                         div()
@@ -1417,13 +1390,21 @@ impl Workspace {
                                     .enumerate()
                                     .map(|(i, (name, label))| {
                                         row(
-                                            cx,
+                                            p,
                                             ("audio-option", field * 10000 + i),
                                             self.audio_field == field
                                                 && self.audio_cursors[field] == i,
                                         )
-                                        .child(if name == selected { "✓" } else { " " })
-                                        .child(div().truncate().child(label))
+                                        .h(px(36.))
+                                        .child(
+                                            div()
+                                                .size(px(16.))
+                                                .flex_none()
+                                                .children((name == selected).then(|| {
+                                                    ui::icon(icons::CHECK, 16., p.accent)
+                                                })),
+                                        )
+                                        .child(div().flex_1().min_w_0().truncate().child(label))
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
                                                 this.audio_field = field;
@@ -1456,7 +1437,7 @@ impl Workspace {
         } else {
             tr(cx, "Unavailable").to_owned()
         };
-        let colors = palette(cx);
+        let p = palette(cx);
         let bounds = self.volume_bounds.clone();
         // The label matches the button captions. Slider and value span the dial field's width.
         div()
@@ -1468,8 +1449,8 @@ impl Workspace {
             .max_w_full()
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(colors.muted))
+                    .type_(type_::SM)
+                    .text_color(p.muted)
                     .child(tr(cx, "Output volume")),
             )
             .child(
@@ -1497,47 +1478,22 @@ impl Workspace {
                                     .size_full(),
                             )
                             .child(
-                                // Green to yellow to red over the whole track; the grey
-                                // cover hides the part above the current level.
+                                // Fuge bars are neutral: a track in `track` and a fill in the
+                                // text color, up to the current level.
                                 div()
                                     .relative()
                                     .w_full()
-                                    .h(px(8.))
+                                    .h(px(6.))
+                                    .rounded_full()
+                                    .bg(p.track)
                                     .child(
                                         div()
                                             .absolute()
                                             .left_0()
-                                            .w(relative(0.5))
+                                            .w(relative(fraction))
                                             .h_full()
-                                            .rounded_l_full()
-                                            .bg(linear_gradient(
-                                                90.,
-                                                linear_color_stop(rgb(colors.good), 0.),
-                                                linear_color_stop(rgb(colors.warning), 1.),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(relative(0.5))
-                                            .w(relative(0.5))
-                                            .h_full()
-                                            .rounded_r_full()
-                                            .bg(linear_gradient(
-                                                90.,
-                                                linear_color_stop(rgb(colors.warning), 0.),
-                                                linear_color_stop(rgb(colors.error), 1.),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .right_0()
-                                            .w(relative(1. - fraction))
-                                            .h_full()
-                                            .rounded_r_full()
-                                            .when(fraction == 0., |d| d.rounded_l_full())
-                                            .bg(rgb(colors.border)),
+                                            .rounded_full()
+                                            .bg(p.text),
                                     ),
                             )
                             .when(self.snapshot.output_volume.is_some(), |d| {
@@ -1548,9 +1504,9 @@ impl Workspace {
                                         .ml(px(-VOLUME_KNOB / 2.))
                                         .size(px(VOLUME_KNOB))
                                         .rounded_full()
-                                        .bg(rgb(colors.text))
+                                        .bg(p.text)
                                         .border_2()
-                                        .border_color(rgb(colors.background)),
+                                        .border_color(p.bg),
                                 )
                             })
                             .on_mouse_down(
@@ -1576,7 +1532,14 @@ impl Workspace {
                                 },
                             )),
                     )
-                    .child(div().flex_shrink_0().whitespace_nowrap().child(value)),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .type_(type_::SM)
+                            .text_color(p.muted)
+                            .child(value),
+                    ),
             )
     }
 
@@ -1595,48 +1558,27 @@ impl Workspace {
     }
 
     fn account_view(&self, cx: &Context<Self>) -> AnyElement {
-        let mut pane = column();
+        let p = palette(cx);
+        let mut fields = ui::card(p);
         for (i, label) in ["Server", "User", "Domain", "Login", "Password"]
             .into_iter()
             .enumerate()
         {
-            pane = pane.child(
-                div()
-                    .border_l_2()
-                    .border_color(rgb(if self.account_cursor == i {
-                        palette(cx).accent
-                    } else {
-                        palette(cx).background
-                    }))
-                    .pl_2()
-                    .child(input_row(cx, label, self.account[i].clone())),
-            );
+            fields = fields.child(input_row(cx, label, self.account[i].clone()));
         }
-        if self.snapshot.account.has_password && self.account[4].read(cx).value().is_empty() {
-            pane = pane.child(
-                div()
-                    .pl(px(152.))
-                    .text_color(rgb(palette(cx).muted))
-                    .text_sm()
-                    .child(tr(cx, "Saved password will be kept")),
-            );
-        }
-        pane.child(
-            div().mt_3().child(
-                button(
-                    cx,
+        // A keyboard cursor on the switch or the button shows as the accent frame.
+        let secure = ui::settings_card(p)
+            .when(self.account_cursor == 5, |card| card.border_color(p.accent))
+            .child(
+                ui::setting(
+                    p,
                     "secure",
-                    if self.account_secure {
-                        tr(cx, "[x] TLS and SRTP")
-                    } else {
-                        tr(cx, "[ ] TLS and SRTP")
-                    },
-                    if self.account_cursor == 5 {
-                        palette(cx).accent
-                    } else {
-                        palette(cx).text
-                    },
+                    tr(cx, "TLS and SRTP"),
+                    None,
+                    ui::switch(p, self.account_secure),
                 )
+                .debug_selector(|| "secure".into())
+                .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.account_cursor = 5;
                     this.account_secure = !this.account_secure;
@@ -1644,41 +1586,46 @@ impl Workspace {
                     window.focus(&this.focus);
                     cx.notify();
                 })),
-            ),
+            );
+        let save = button(
+            cx,
+            "save-account",
+            None,
+            tr(cx, "Save account"),
+            BtnKind::Primary,
+            p.card,
         )
-        .child(
-            div().mt_3().child(
-                button(
-                    cx,
-                    "save-account",
-                    tr(cx, "Save account"),
-                    if self.account_cursor == 6 {
-                        palette(cx).accent
-                    } else {
-                        palette(cx).text
-                    },
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.save_account(window, cx))),
-            ),
-        )
-        .into_any_element()
+        .when(self.account_cursor == 6, |save| save.border_color(p.accent))
+        .on_click(cx.listener(|this, _, window, cx| this.save_account(window, cx)));
+        page()
+            .child(fields)
+            .child(secure)
+            .child(div().flex().child(save))
+            .into_any_element()
     }
 
     fn history(&self, cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx);
         let mut pane = column();
         if self.snapshot.history.is_empty() {
-            pane = pane.child(
-                div()
-                    .text_color(rgb(palette(cx).muted))
-                    .child(tr(cx, "No calls yet.")),
-            );
+            pane = pane.child(ui::empty(p, tr(cx, "No calls yet.")));
         }
         if let Some(call) = self.snapshot.history.get(self.history_cursor) {
             let target = call.target.clone();
             pane = pane.child(
-                button(cx, "redial", tr(cx, "Dial"), palette(cx).accent).on_click(cx.listener(
-                    move |this, _, _, cx| this.dispatch(Action::Dial(target.clone()), cx),
-                )),
+                div().flex().child(
+                    button(
+                        cx,
+                        "redial",
+                        Some(icons::PHONE),
+                        tr(cx, "Dial"),
+                        BtnKind::Primary,
+                        p.card,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dispatch(Action::Dial(target.clone()), cx)
+                    })),
+                ),
             );
         }
         pane.child(
@@ -1695,37 +1642,43 @@ impl Workspace {
                     } else {
                         &call.peer
                     };
-                    row(cx, ("history", i), self.history_cursor == i)
-                        .child(if call.direction == CallDirection::Incoming {
-                            "↓"
-                        } else {
-                            "↑"
-                        })
+                    let missed = call.outcome == CallOutcome::Missed;
+                    let (glyph, glyph_color) = match (missed, call.direction) {
+                        (true, _) => (icons::PHONE_MISSED, p.bad),
+                        (_, CallDirection::Incoming) => (icons::PHONE_INCOMING, p.muted),
+                        _ => (icons::PHONE_OUTGOING, p.muted),
+                    };
+                    row(p, ("history", i), self.history_cursor == i)
+                        .child(ui::icon(glyph, 16., glyph_color))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .child(domain::clamp_text(peer, domain::MAX_PEER_DISPLAY_LENGTH)),
+                                .flex()
+                                .flex_col()
+                                .child(div().truncate().child(domain::clamp_text(
+                                    peer,
+                                    domain::MAX_PEER_DISPLAY_LENGTH,
+                                )))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .type_(type_::XS)
+                                        .text_color(p.muted)
+                                        .child(history_time(cx, call.ended_at, self.snapshot.now)),
+                                ),
                         )
-                        .child(div().w(px(112.)).child(history_result(cx, call)))
                         .child(
                             div()
-                                .w(px(148.))
-                                .text_color(rgb(palette(cx).muted))
-                                .child(history_time(cx, call.ended_at, self.snapshot.now)),
+                                .flex_shrink_0()
+                                .text_color(if missed { p.bad } else { p.muted })
+                                .child(history_result(cx, call)),
                         )
                         .child(
-                            icon_button(
-                                format!("history-dial-{i}").into(),
-                                "icons/call.svg",
-                                palette(cx).good,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
+                            icon_button(p, format!("history-dial-{i}").into(), icons::PHONE)
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dispatch(Action::Dial(target.clone()), cx)
-                                },
-                            )),
+                                })),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.history_cursor = i;
@@ -1738,18 +1691,8 @@ impl Workspace {
     }
 
     fn footer(&self, compact: bool, cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx);
         let state = &self.snapshot.state;
-        let incoming = state.call_state == CallState::Incoming;
-        let mut call = tr(cx, call_text(state.call_state)).to_owned();
-        if state.call_state == CallState::Active {
-            call.push_str(&format!(
-                " {}",
-                duration(state.call_started_at, self.snapshot.now)
-            ));
-        }
-        if !compact && state.call_state != CallState::Idle {
-            call.push_str(&format!(" {}", display_peer(cx, &state.peer)));
-        }
         let mut error = if !self.settings_error.is_empty() {
             format!("{}: {}", tr(cx, "Settings"), self.settings_error)
         } else if self.dispatch_error.is_empty() {
@@ -1761,51 +1704,46 @@ impl Workspace {
         if !password.is_empty() {
             error = error.replace(password, "••••");
         }
-        let mut footer = div()
+        let tone = registration_tone(&self.snapshot);
+        div()
             .flex()
             .flex_col()
             .flex_shrink_0()
+            .gap(px(8.))
+            .px(px(PAD))
+            .py(px(8.))
             .border_t_1()
-            .border_color(rgb(palette(cx).border));
-        if !error.is_empty() {
-            footer = footer.child(
-                div()
-                    .px_4()
-                    .py_2()
-                    .text_color(rgb(palette(cx).error))
-                    .child(format!(
+            .border_color(p.line)
+            .type_(type_::SM)
+            .text_color(p.muted)
+            .when(!error.is_empty(), |footer| {
+                footer.child(ui::banner(
+                    p,
+                    Tone::Bad,
+                    format!(
                         "{}: {}",
                         tr(cx, "Error"),
                         domain::clamp_text(&error, domain::MAX_COMMAND_ERROR)
-                    )),
-            );
-        }
-        footer
+                    ),
+                ))
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .px_4()
-                    .py_2()
-                    .bg(rgb(if incoming {
-                        palette(cx).warning
-                    } else {
-                        palette(cx).panel
-                    }))
-                    .text_color(rgb(if incoming {
-                        palette(cx).panel
-                    } else {
-                        palette(cx).text
-                    }))
                     .child(
                         div()
-                            .text_color(rgb(if incoming {
-                                palette(cx).panel
-                            } else {
-                                registration_color(cx, &self.snapshot)
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(ui::dot(match tone {
+                                Tone::Ok => p.ok,
+                                Tone::Bad => p.bad,
+                                _ => p.warn_dot,
                             }))
-                            .child(format!("● {}", tr(cx, short_registration(&self.snapshot)))),
+                            .child(tr(cx, short_registration(&self.snapshot))),
                     )
                     .when(
                         !compact && !self.snapshot.account.username.is_empty(),
@@ -1816,13 +1754,14 @@ impl Workspace {
                             )))
                         },
                     )
-                    .child("│")
-                    .child(div().flex_1().truncate().child(call))
+                    .child(div().flex_1())
                     .when(
                         state.call_state == CallState::Active && state.muted,
-                        |bar| bar.child(tr(cx, "Muted")),
+                        |bar| bar.child(ui::pill(p, Tone::Neutral, p.raised, tr(cx, "Muted"))),
                     )
-                    .child(tr(cx, if state.dnd { "DND on" } else { "DND off" })),
+                    .when(state.dnd, |bar| {
+                        bar.child(ui::pill(p, Tone::Accent, p.raised, tr(cx, "DND on")))
+                    }),
             )
             .into_any_element()
     }
@@ -1852,16 +1791,17 @@ impl Render for Workspace {
             View::Settings => self.settings_view(cx),
             View::Help => self.help_view(cx),
         };
+        let p = palette(cx);
         div()
             .id("workspace")
             .size_full()
             .flex()
             .flex_col()
             .relative()
-            .bg(rgb(palette(cx).background))
-            .text_color(rgb(palette(cx).text))
-            .font_family("sans-serif")
-            .text_size(px(14.))
+            .bg(p.bg)
+            .text_color(p.text)
+            .font_family(fuge::FAMILY)
+            .type_(type_::MD)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .when(compact, |root| {
@@ -1880,7 +1820,7 @@ impl Render for Workspace {
                             .id("active-pane")
                             .flex_1()
                             .min_w_0()
-                            .p_6()
+                            .p(px(if compact { PAD } else { PANE_PAD }))
                             .overflow_y_scroll()
                             .children(banner)
                             .child(body),
@@ -1889,92 +1829,140 @@ impl Render for Workspace {
             .child(self.footer(compact, cx))
             .when(self.quit_pending, |root| {
                 root.child(
-                    div()
-                        .occlude()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgba((palette(cx).overlay << 8) | 0xaa))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_4()
-                                .p_6()
-                                .bg(rgb(palette(cx).panel))
-                                .border_1()
-                                .border_color(rgb(palette(cx).warning))
-                                .rounded_md()
-                                .child(tr(cx, "A call is in progress. Quit anyway?"))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_3()
-                                        .child(
-                                            button(
-                                                cx,
-                                                "confirm-quit",
-                                                tr(cx, "Quit"),
-                                                palette(cx).error,
-                                            )
-                                            .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                    ui::modal_backdrop(p).child(
+                        ui::modal(p)
+                            .child(tr(cx, "A call is in progress. Quit anyway?"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        button(
+                                            cx,
+                                            "cancel-quit",
+                                            None,
+                                            tr(cx, "Stay"),
+                                            BtnKind::Primary,
+                                            p.raised,
                                         )
-                                        .child(
-                                            button(
-                                                cx,
-                                                "cancel-quit",
-                                                tr(cx, "Stay"),
-                                                palette(cx).text,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.quit_pending = false;
-                                                    cx.notify();
-                                                }),
-                                            ),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.quit_pending = false;
+                                                cx.notify();
+                                            }),
                                         ),
-                                ),
-                        ),
+                                    )
+                                    .child(
+                                        button(
+                                            cx,
+                                            "confirm-quit",
+                                            None,
+                                            tr(cx, "Quit"),
+                                            BtnKind::Danger,
+                                            p.raised,
+                                        )
+                                        .on_click(cx.listener(|_, _, _, cx| cx.quit())),
+                                    ),
+                            ),
+                    ),
                 )
             })
     }
 }
 
+/// Blocks of a view one below the other. It fills the height, so lists can scroll inside.
 fn column() -> Div {
-    div().flex().flex_col().gap_3().size_full()
+    page().h_full()
 }
-fn heading(cx: &App, title: &'static str) -> Div {
-    div()
-        .mb_3()
-        .text_xl()
-        .text_color(rgb(palette(cx).accent))
-        .child(tr(cx, title))
-}
-fn input_row(cx: &App, label: &'static str, input: Entity<TextInput>) -> Div {
+/// Like `column`, but as tall as its content, so the pane scrolls instead.
+fn page() -> Div {
     div()
         .flex()
-        .items_center()
-        .gap_3()
-        .child(
-            div()
-                .w(px(140.))
-                .flex_shrink_0()
-                .text_color(rgb(palette(cx).muted))
-                .child(tr(cx, label)),
-        )
-        .child(
-            div()
-                .debug_selector(|| format!("input-{label}"))
-                .flex_1()
-                .min_w_0()
-                .child(input),
-        )
+        .flex_col()
+        .gap(px(GAP))
+        .w_full()
+        .max_w(px(720.))
 }
-fn circle(id: SharedString, size: f32, bg: u32) -> Stateful<Div> {
+/// Labeled input of a view. The wrapper carries the selector `input-<label>`.
+fn input_row(cx: &App, label: &'static str, input: Entity<TextInput>) -> Div {
+    ui::field(
+        palette(cx),
+        tr(cx, label),
+        div()
+            .debug_selector(|| format!("input-{label}"))
+            .w_full()
+            .child(input),
+        None,
+    )
+}
+
+/// Look of a round button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Round {
+    /// Surface in `card`, for keys and switches.
+    Key,
+    /// The one main action: text color as surface.
+    Primary,
+    /// Hang up and decline.
+    Danger,
+    /// A switch that is on.
+    Active,
+    /// No surface until hover.
+    Ghost,
+}
+fn round(
+    p: &Palette,
+    id: impl Into<SharedString>,
+    size: f32,
+    kind: Round,
+    glyph: &'static str,
+    glyph_size: f32,
+) -> Stateful<Div> {
+    round_with(p, id, size, kind, glyph, glyph_size, true)
+}
+fn round_with(
+    p: &Palette,
+    id: impl Into<SharedString>,
+    size: f32,
+    kind: Round,
+    glyph: &'static str,
+    glyph_size: f32,
+    enabled: bool,
+) -> Stateful<Div> {
+    round_base(p, id, size, kind, enabled).child(ui::icon(
+        glyph,
+        glyph_size,
+        round_colors(p, kind).1,
+    ))
+}
+/// Surface and foreground of a round button.
+fn round_colors(p: &Palette, kind: Round) -> (Hsla, Hsla) {
+    match kind {
+        Round::Key => (p.card, p.text),
+        Round::Primary => (p.text, p.bg),
+        Round::Danger => (p.bad, p.bg),
+        Round::Active => (p.accent_soft, p.accent),
+        Round::Ghost => (Hsla::transparent_black(), p.muted),
+    }
+}
+/// A circle for the caller to fill: digit keys put text in it.
+fn round_base(
+    p: &Palette,
+    id: impl Into<SharedString>,
+    size: f32,
+    kind: Round,
+    enabled: bool,
+) -> Stateful<Div> {
+    let (bg, fg) = round_colors(p, kind);
+    let hover = match kind {
+        Round::Primary => p.text_press,
+        Round::Ghost => p.press,
+        _ => bg.blend(p.press),
+    };
+    let id: SharedString = id.into();
     let selector = id.to_string();
-    div()
+    let circle = div()
         .id(id)
         .debug_selector(move || selector)
         .flex()
@@ -1983,56 +1971,49 @@ fn circle(id: SharedString, size: f32, bg: u32) -> Stateful<Div> {
         .justify_center()
         .size(px(size))
         .rounded_full()
-        .bg(rgb(bg))
-}
-fn pressable(button: Stateful<Div>) -> Stateful<Div> {
-    button.cursor_pointer().hover(|style| style.opacity(0.85))
+        .bg(bg)
+        .text_color(fg);
+    if enabled {
+        circle.cursor_pointer().hover(move |style| style.bg(hover))
+    } else {
+        circle.opacity(0.55)
+    }
 }
 fn keypad_grid(
     prefix: &'static str,
     cx: &Context<Workspace>,
     press: fn(&mut Workspace, char, &mut Window, &mut Context<Workspace>),
 ) -> Div {
+    let p = palette(cx);
     div()
         .grid()
         .grid_cols(3)
-        .gap_3()
+        .gap(px(GAP))
         .children(KEYPAD.iter().map(|&(digit, letters)| {
-            pressable(circle(
-                format!("{prefix}-{digit}").into(),
-                56.,
-                palette(cx).panel,
-            ))
-            .flex_col()
-            .gap_0()
-            .child(div().text_xl().child(digit.to_string()))
-            .when(!letters.is_empty(), |key| {
-                key.child(
+            round_base(p, format!("{prefix}-{digit}"), 56., Round::Key, true)
+                .flex_col()
+                .gap_0()
+                .child(
                     div()
-                        .text_size(px(9.))
-                        .text_color(rgb(palette(cx).muted))
-                        .child(letters),
+                        .type_(type_::XL)
+                        .line_height(relative(1.1))
+                        .child(digit.to_string()),
                 )
-            })
-            .on_click(cx.listener(move |this, _, window, cx| press(this, digit, window, cx)))
+                .when(!letters.is_empty(), |key| {
+                    key.child(
+                        div()
+                            .type_(type_::XS)
+                            .line_height(relative(1.))
+                            .text_color(p.muted)
+                            .child(letters),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| press(this, digit, window, cx)))
         }))
 }
-fn icon(path: &'static str, size: f32, color: u32) -> Svg {
-    svg().path(path).size(px(size)).text_color(rgb(color))
-}
-fn icon_button(id: SharedString, path: &'static str, color: u32) -> Stateful<Div> {
+fn icon_button(p: &Palette, id: SharedString, glyph: &'static str) -> Stateful<Div> {
     let selector = id.to_string();
-    pressable(
-        div()
-            .id(id)
-            .debug_selector(move || selector)
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .size(px(32.)),
-    )
-    .child(icon(path, 18., color))
+    ui::icon_btn(p, id, glyph, true).debug_selector(move || selector)
 }
 fn labeled(cx: &App, button: impl IntoElement, label: &'static str) -> Div {
     div()
@@ -2044,24 +2025,22 @@ fn labeled(cx: &App, button: impl IntoElement, label: &'static str) -> Div {
         .when(!label.is_empty(), |column| {
             column.child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(palette(cx).muted))
+                    .type_(type_::SM)
+                    .text_color(palette(cx).muted)
                     .child(tr(cx, label)),
             )
         })
 }
-fn avatar(cx: &App, name: &str) -> Div {
+fn avatar(p: &Palette, name: &str) -> Div {
     div()
         .flex()
         .items_center()
         .justify_center()
         .size(px(96.))
         .rounded_full()
-        .bg(rgb(palette(cx).panel))
-        .border_1()
-        .border_color(rgb(palette(cx).border))
-        .text_size(px(36.))
-        .text_color(rgb(palette(cx).accent))
+        .bg(p.raised)
+        .type_(type_::XXL)
+        .text_color(p.text)
         .child(initials(name))
 }
 /// First letters of the first two words that start with a letter, so "Alice (203)" gives "A".
@@ -2072,56 +2051,30 @@ fn initials(name: &str) -> String {
         .flat_map(char::to_uppercase)
         .collect()
 }
-fn call_status(cx: &App, snapshot: &Snapshot) -> (String, u32) {
+fn call_status(cx: &App, snapshot: &Snapshot) -> (String, Tone) {
     let state = &snapshot.state;
     match state.call_state {
-        CallState::Incoming => (tr(cx, "Incoming call").into(), palette(cx).warning),
-        CallState::Outgoing => (tr(cx, "Calling…").into(), palette(cx).warning),
-        CallState::Active if state.on_hold => (tr(cx, "On hold").into(), palette(cx).warning),
-        CallState::Active => (
-            duration(state.call_started_at, snapshot.now),
-            palette(cx).good,
-        ),
-        CallState::Idle => (String::new(), palette(cx).muted),
+        CallState::Incoming => (tr(cx, "Incoming call").into(), Tone::Accent),
+        CallState::Outgoing => (tr(cx, "Calling…").into(), Tone::Accent),
+        CallState::Active if state.on_hold => (tr(cx, "On hold").into(), Tone::Warn),
+        CallState::Active => (duration(state.call_started_at, snapshot.now), Tone::Ok),
+        CallState::Idle => (String::new(), Tone::Neutral),
     }
 }
-fn button(cx: &App, id: &'static str, label: impl Into<SharedString>, color: u32) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(|| id.to_owned())
-        .px_3()
-        .py_2()
-        .rounded_sm()
-        .border_1()
-        .border_color(rgb(palette(cx).border))
-        .bg(rgb(palette(cx).panel))
-        .text_color(rgb(color))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(palette(cx).hover)))
-        .child(label.into())
+fn button(
+    cx: &App,
+    id: &'static str,
+    glyph: Option<&'static str>,
+    label: &str,
+    kind: BtnKind,
+    lift: Hsla,
+) -> Stateful<Div> {
+    ui::btn(palette(cx), id, glyph, label, kind, lift, true).debug_selector(|| id.to_owned())
 }
-fn row(cx: &App, id: (&'static str, usize), selected: bool) -> Stateful<Div> {
-    div()
-        .id(id)
+fn row(p: &Palette, id: (&'static str, usize), selected: bool) -> Stateful<Div> {
+    ui::list_row(p, id)
         .debug_selector(|| format!("{}-{}", id.0, id.1))
-        .flex()
-        .items_center()
-        .gap_3()
-        .px_3()
-        .py_2()
-        .rounded_sm()
-        .cursor_pointer()
-        .bg(rgb(if selected {
-            palette(cx).selection
-        } else {
-            palette(cx).background
-        }))
-        .text_color(rgb(if selected {
-            palette(cx).selection_text
-        } else {
-            palette(cx).text
-        }))
-        .hover(|style| style.bg(rgb(palette(cx).hover)))
+        .when(selected, |row| row.bg(p.accent_soft))
 }
 fn volume_steps(volume: f32) -> i32 {
     (volume.clamp(0.0, 1.0) * VOLUME_STEPS as f32).round() as i32
@@ -2196,14 +2149,7 @@ fn audio_options(cx: &App, snapshot: &Snapshot, field: usize) -> Vec<(String, St
     }
     options
 }
-fn call_text(state: CallState) -> &'static str {
-    match state {
-        CallState::Incoming => "Incoming",
-        CallState::Outgoing => "Calling",
-        CallState::Active => "Active",
-        _ => "Idle",
-    }
-}
+
 fn display_peer(cx: &App, peer: &str) -> String {
     if peer.trim().is_empty() {
         tr(cx, "Unknown peer").into()
@@ -2248,13 +2194,13 @@ fn registration_text(cx: &App, snapshot: &Snapshot) -> String {
         domain::clamp_text(&translated, domain::MAX_COMMAND_ERROR)
     }
 }
-fn registration_color(cx: &App, snapshot: &Snapshot) -> u32 {
+fn registration_tone(snapshot: &Snapshot) -> Tone {
     if snapshot.state.registered || snapshot.state.registration == RegistrationState::Registered {
-        palette(cx).good
+        Tone::Ok
     } else if snapshot.state.registration == RegistrationState::Failed {
-        palette(cx).error
+        Tone::Bad
     } else {
-        palette(cx).warning
+        Tone::Warn
     }
 }
 fn duration(start: Option<DateTime<Utc>>, end: DateTime<Utc>) -> String {

@@ -12,7 +12,6 @@ use tempfile::TempDir;
 use crate::{
     platform::{Backend, BackendEvent, Node},
     session::Config,
-    settings::OmarchyTheme,
     storage::Store,
 };
 
@@ -306,7 +305,7 @@ fn sippy_figure_is_visible_in_the_desktop_sidebar(cx: &mut TestAppContext) {
     let figure = cx.debug_bounds("sippy-figure").unwrap();
     let navigation = cx.debug_bounds("view-0").unwrap();
     assert_eq!(figure.size, gpui::size(px(64.), px(64.)));
-    assert!(figure.left() >= px(0.) && figure.right() <= px(190.));
+    assert!(figure.left() >= px(0.) && figure.right() <= px(NAV_W));
     assert!(figure.top() >= px(0.) && figure.bottom() <= navigation.top());
     assert!(cx.debug_bounds("sippy-compact-header").is_none());
 }
@@ -483,7 +482,7 @@ fn settings_switch_live_and_persist_without_losing_input(cx: &mut TestAppContext
             }
         );
         assert_eq!(tr(cx, "Settings"), "Einstellungen");
-        assert_eq!(palette(cx).background, 0xf8efe7);
+        assert!(std::ptr::eq(palette(cx), fuge::palette(false, false)));
         assert_eq!(this.dial.read(cx).value(), "123");
         assert!(this.settings_error.is_empty());
     });
@@ -502,7 +501,7 @@ fn settings_switch_live_and_persist_without_losing_input(cx: &mut TestAppContext
     workspace.read_with(cx, |_, cx| {
         assert_eq!(preferences(cx), Preferences::default());
         assert_eq!(tr(cx, "Settings"), "Settings");
-        assert_eq!(palette(cx).background, 0x2d2a2e);
+        assert!(std::ptr::eq(palette(cx), fuge::palette(true, false)));
     });
     assert_eq!(store.load_preferences().unwrap(), Preferences::default());
     store
@@ -519,54 +518,39 @@ fn settings_switch_live_and_persist_without_losing_input(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-fn omarchy_theme_is_offered_only_with_a_colors_file_or_when_saved(cx: &mut TestAppContext) {
+fn dark_and_light_have_different_palettes_and_render_every_view(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
-    let store = Store::new(fixture.directory.path());
-    let missing = fixture.directory.path().join("missing.toml");
-    cx.update(|cx| cx.set_global(OmarchyTheme::new(Some(missing))));
-    let (workspace, cx) = fixture.open(cx);
-    workspace.update(cx, |this, cx| this.load_settings(store.clone(), cx));
-    show(cx, View::Settings);
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("theme-light").is_some());
-    assert!(cx.debug_bounds("theme-omarchy").is_none());
-    // A choice saved on an Omarchy system stays visible and selected.
-    store
-        .save_preferences(&Preferences {
-            language: Language::English,
-            theme: Theme::Omarchy,
-        })
-        .unwrap();
-    workspace.update(cx, |this, cx| this.load_settings(store, cx));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("theme-omarchy").is_some());
-    workspace.read_with(cx, |_, cx| assert_eq!(palette(cx).background, 0x2d2a2e));
-}
-
-#[gpui::test]
-fn omarchy_theme_follows_the_current_colors_file(cx: &mut TestAppContext) {
-    let fixture = Fixture::new();
-    let store = Store::new(fixture.directory.path());
-    let colors = fixture.directory.path().join("colors.toml");
-    std::fs::write(&colors, "background = \"#123456\"\naccent = \"#abcdef\"\n").unwrap();
-    cx.update(|cx| cx.set_global(OmarchyTheme::new(Some(colors.clone()))));
-    let (workspace, cx) = fixture.open(cx);
-    workspace.update(cx, |this, cx| this.load_settings(store.clone(), cx));
-    show(cx, View::Settings);
-    click(cx, "theme-omarchy");
-    workspace.read_with(cx, |_, cx| {
-        assert_eq!(preferences(cx).theme, Theme::Omarchy);
-        assert_eq!(palette(cx).background, 0x123456);
-        assert_eq!(palette(cx).accent, 0xabcdef);
-    });
-    assert_eq!(store.load_preferences().unwrap().theme, Theme::Omarchy);
-    std::fs::write(&colors, "background = \"#654321\"\n").unwrap();
-    // The poll loop does this once per second; it does not run under the test platform.
-    workspace.update(cx, |this, cx| this.reload_omarchy(cx));
-    cx.run_until_parked();
-    workspace.read_with(cx, |_, cx| assert_eq!(palette(cx).background, 0x654321));
-    click(cx, "theme-dark");
-    workspace.read_with(cx, |_, cx| assert_eq!(palette(cx).background, 0x2d2a2e));
+    let (_, cx) = fixture.open(cx);
+    let mut seen = Vec::new();
+    for theme in [Theme::Dark, Theme::Light] {
+        cx.update(|_, cx| {
+            cx.set_global(Preferences {
+                theme,
+                ..Preferences::default()
+            })
+        });
+        for size in [
+            gpui::size(px(980.), px(640.)),
+            gpui::size(px(420.), px(640.)),
+        ] {
+            cx.simulate_resize(size);
+            for view in View::ALL {
+                show(cx, view);
+            }
+            click(cx, "view-help");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("view-0").is_some());
+            assert!(cx.debug_bounds("view-help").is_some());
+        }
+        seen.push(cx.update(|_, cx| palette(cx)));
+    }
+    let [dark, light] = [seen[0], seen[1]];
+    assert!(std::ptr::eq(dark, fuge::palette(true, false)));
+    assert!(std::ptr::eq(light, fuge::palette(false, false)));
+    assert!(dark.bg.l < light.bg.l);
+    assert!(dark.text.l > light.text.l);
+    assert_ne!(dark.accent, light.accent);
+    assert_ne!(dark.card, light.card);
 }
 
 #[gpui::test]

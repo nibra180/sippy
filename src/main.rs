@@ -16,9 +16,8 @@ use gpui::{
 };
 use sippy::{
     assets::Assets,
-    baresip, input,
+    baresip, fuge, input,
     session::{Config, SessionHandle, Snapshot},
-    settings::OmarchyTheme,
     storage,
     ui::Workspace,
 };
@@ -131,7 +130,10 @@ fn run() -> Result<()> {
         let app = Application::new().with_assets(Assets);
         app.run(move |cx: &mut App| {
             input::init(cx);
-            cx.set_global(OmarchyTheme::new(OmarchyTheme::default_path()));
+            // Without Inter the text falls back to a system font.
+            if let Err(error) = fuge::register_fonts(cx) {
+                eprintln!("sippy: Inter is not available: {error:#}");
+            }
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();

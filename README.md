@@ -81,9 +81,9 @@ Without `--baresip-log`, baresip logs nothing. Logs and SIP traces can contain p
 
 ## Usage
 
-Wide windows show the navigation as a sidebar, narrow ones at the top. The Sippy mascot appears in the sidebar or in a compact header and reflects the current status: green for a call, red without registration, purple for do not disturb, and pink when ready. Calls take priority, followed by missing registration and do not disturb. Text status indicators remain available. The question mark icon at its end, or `F1`, opens a list of all keyboard shortcuts. `Ctrl+1` to `Ctrl+5` open Phone, Contacts, Account, History and Settings. `Ctrl+Tab` and `Ctrl+Shift+Tab` go forward and back. `Ctrl+F` jumps to the contact search. These shortcuts also work in text fields. Everything else uses the mouse. Only the Phone view takes keyboard input without a click first.
+Wide windows show the navigation as a sidebar, narrow ones at the top. The Sippy mascot appears in the sidebar or in a compact header and reflects the current status: green for a call, red without registration, purple for do not disturb, and pink when ready. Calls take priority, followed by missing registration and do not disturb. Text status indicators remain available. The Help entry at its end (a question mark icon in the compact layout), or `F1`, opens a list of all keyboard shortcuts. `Ctrl+1` to `Ctrl+5` open Phone, Contacts, Account, History and Settings. `Ctrl+Tab` and `Ctrl+Shift+Tab` go forward and back. `Ctrl+F` jumps to the contact search. These shortcuts also work in text fields. Everything else uses the mouse. Only the Phone view takes keyboard input without a click first.
 
-- Phone: The dial pad follows the Android phone app. Typed characters go to the dial field, even after Esc. The green button dials, DND sits to its left, and backspace to its right deletes the last character. The volume control sits below.
+- Phone: The dial pad follows the Android phone app. Typed characters go to the dial field, even after Esc. The round dark button dials, DND sits to its left, and backspace to its right deletes the last character. The volume control sits below.
 - Call screen: Every incoming or outgoing call switches the app to Phone. Incoming calls pause MPRIS players, show a desktop notification and raise the window. They show "Decline" on the left and "Answer" on the right. During a call there are Mute, Keypad, Hold, DND, hang up and the volume control. The open keypad sends clicked and typed digits, `*` and `#` as DTMF right away. Mute and Keypad are disabled while the call is on hold. In the other views a banner leads back to the call.
 - Contacts: A click selects an entry. The icons on the right call or delete it. "Add" opens the form.
 - Account: Fill in the fields, toggle "TLS and SRTP" and save with "Save account". An empty password keeps the stored one.
@@ -95,7 +95,7 @@ In text fields, Tab moves to the next field and Esc leaves the field. Enter dial
 
 ### Theme
 
-"Dark" and "Light" are fixed Monokai Pro palettes. "Omarchy" takes its colors from `~/.local/state/omarchy/current/theme/colors.toml`, or from `~/.config/omarchy/current/theme/` on older Omarchy releases. The button only appears if that file exists at start or "Omarchy" is already saved. The app rereads the file every second, so switching with `omarchy-theme-set` shows up without a restart. A missing color comes from Light if the file sets `mode = "light"` or has a light background, and from Dark otherwise. Without the file, the app uses Dark.
+"Dark" and "Light" use the palettes of the Fuge design system (rules in `fuge/DESIGN.md`, colors generated from `fuge.json`). The app does not follow the system theme. A saved "omarchy" setting from an older version loads as "Dark".
 
 ### Audio and volume
 
@@ -116,7 +116,7 @@ The app handles one account and one call at a time. The history keeps at most 20
 - `src/ui.rs`: GPUI workspace with navigation, content area, status bar and quit dialog.
 - `src/settings.rs`: language, translations and color palettes.
 - `src/input.rs`: length-limited Unicode input with IME, selection, clipboard and password masking.
-- `src/assets.rs`: UI icons and the app logo embedded in the binary.
+- `src/assets.rs`: Fuge icons and the app logo embedded in the binary.
 
 The app and this README use the vector artwork in `assets/sippy`. The original PNGs remain available; tracing simplifies subtle texture and antialiasing. The desktop launcher uses `assets/logo/sippy-icon.png`, installed as `share/icons/hicolor/512x512/apps/sippy.png` under the installation prefix.
 
@@ -135,9 +135,9 @@ The tracing tools are only needed to regenerate the artwork, not to build or run
 make check
 ```
 
-`make check` runs the formatter check, the tests and Clippy. The tests use temporary files, simulated SIP events and private D-Buses, never a real SIP account. The GPUI interaction tests run on GPUI's test platform.
+`make check` runs the formatter check, the tests and Clippy. It also runs the Fuge color check (`node tools/fuge-gpui.mjs --check`) and its tests with Node.js 22. The color check fails on fixed colors in the Rust code and on a palette that no longer matches `fuge.json`. The tests use temporary files, simulated SIP events and private D-Buses, never a real SIP account. The GPUI interaction tests run on GPUI's test platform.
 
-GitHub Actions runs the same `make check` on Ubuntu 24.04 with Rust Stable for branch pushes and pull requests. The CI workflow can also be started manually from the Actions tab. It installs the required system libraries and D-Bus and caches Cargo dependencies and build outputs. It does not run the desktop smoke test or make real SIP calls.
+GitHub Actions runs the same `make check` on Ubuntu 24.04 with Rust Stable and Node.js 22 for branch pushes and pull requests. The CI workflow can also be started manually from the Actions tab. It installs the required system libraries and D-Bus and caches Cargo dependencies and build outputs. It does not run the desktop smoke test or make real SIP calls.
 
 `make smoke` opens the release build as a real window on the running Hyprland desktop, with a temporary configuration and a private D-Bus. It checks the baresip owner, the missing SIP account and that the app's own baresip process exits cleanly. `make check` doesn't run it.
 
@@ -150,6 +150,6 @@ A real call through a SIP server to another party remains a manual test.
 - [oma.sip](https://github.com/Vinicius-Galleti/oma.sip) by Vinicius Galleti inspired the app. `src/config.tmpl` is based on its baresip configuration template.
 - [Zed](https://github.com/zed-industries/zed), mainly its workspace layout and GPUI entity model.
 - [GPUI](https://gpui.rs/) and the input example from version 0.2.2.
-- [Material Symbols](https://github.com/google/material-design-icons) for the icons.
+- [Lucide](https://lucide.dev) for the icons, taken from the Fuge icon set (ISC license).
 
-The MIT license is in `LICENSE`. It keeps the copyright notice of oma.sip for the configuration template. `src/input.rs` contains the attribution and the Apache 2.0 license of the GPUI example it is based on. The icons in `assets/icons` are also under Apache 2.0, with the license in `assets/icons/LICENSE`.
+The MIT license is in `LICENSE`. It keeps the copyright notice of oma.sip for the configuration template. `src/input.rs` contains the attribution and the Apache 2.0 license of the GPUI example it is based on. The icons in `assets/fuge/icons` are under the ISC license, in `assets/fuge/icons/LICENSE`. Inter in `assets/fuge/fonts` is under the SIL Open Font License.

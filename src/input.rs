@@ -13,11 +13,17 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
-    rgb, size,
+    UTF16Selection, UnderlineStyle, Window, actions, fill, point, prelude::*, px, relative, size,
 };
 
-use crate::settings::palette;
+use crate::{
+    fuge::{
+        self,
+        type_::{self, Typeset},
+        ui::input_box,
+    },
+    settings::palette,
+};
 use editor::{Editor, byte_to_utf16, range_from_utf16, range_to_utf16};
 
 actions!(
@@ -87,6 +93,10 @@ pub struct TextInput {
     editor: Editor,
     placeholder: SharedString,
     secret: bool,
+    /// The dial field: 20 px text in a taller box.
+    large: bool,
+    /// The field sits in a card, so its surface is `raised` instead of `card`.
+    on_card: bool,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     scroll_x: Pixels,
@@ -110,11 +120,25 @@ impl TextInput {
             editor: Editor::new(max_chars),
             placeholder: editor::sanitize(&placeholder, usize::MAX).into(),
             secret,
+            large: false,
+            on_card: false,
             last_layout: None,
             last_bounds: None,
             scroll_x: px(0.),
             is_selecting: false,
         }
+    }
+
+    /// Sets the field for the one number of a view: larger text in a taller box.
+    pub fn large(mut self) -> Self {
+        self.large = true;
+        self
+    }
+
+    /// Sets the field for use inside a card.
+    pub fn on_card(mut self) -> Self {
+        self.on_card = true;
+        self
     }
 
     pub fn value(&self) -> &str {
@@ -438,7 +462,7 @@ impl Element for TextElement {
                 len: display.len(),
                 font: style.font(),
                 color: if editor.text.is_empty() {
-                    rgb(palette(cx).muted).into()
+                    palette(cx).muted
                 } else {
                     style.color
                 },
@@ -457,7 +481,7 @@ impl Element for TextElement {
                     TextRun {
                         len: end - start,
                         underline: Some(UnderlineStyle {
-                            color: Some(rgb(palette(cx).accent).into()),
+                            color: Some(palette(cx).accent),
                             thickness: px(1.),
                             wavy: false,
                         }),
@@ -498,7 +522,7 @@ impl Element for TextElement {
                     point(origin.x + cursor_x, origin.y),
                     size(px(1.), bounds.size.height),
                 ),
-                rgb(palette(cx).accent),
+                palette(cx).accent,
             );
             let selected = editor.selection();
             let selection = if selected.is_empty() {
@@ -511,7 +535,7 @@ impl Element for TextElement {
                         point(origin.x + start.min(end), bounds.top()),
                         point(origin.x + start.max(end), bounds.bottom()),
                     ),
-                    rgb(palette(cx).selection),
+                    palette(cx).accent_soft,
                 ))
             };
             input.last_bounds = Some(bounds);
@@ -586,23 +610,19 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let p = palette(cx);
+        let accent = p.accent;
+        let size = if self.large { type_::XL } else { type_::SM };
+        input_box(p, if self.on_card { p.raised } else { p.card }, false)
             .id("text-input")
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .w_full()
             .min_w(px(0.))
-            .px(px(10.))
-            .py(px(7.))
-            .border_1()
-            .rounded(px(5.))
-            .bg(rgb(palette(cx).panel))
-            .border_color(rgb(palette(cx).border))
-            .focus(|style| style.border_color(rgb(palette(cx).accent)))
-            .text_color(rgb(palette(cx).text))
-            .text_size(px(14.))
-            .line_height(px(22.))
+            .when(self.large, |input| input.h(px(fuge::CONTROL + 12.)))
+            .type_(size)
+            .focus(move |style| style.border_color(accent))
             .overflow_hidden()
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
