@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod baresip;
 pub mod domain;
+pub mod fuge;
 pub mod input;
 pub mod platform;
 pub mod session;
