@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::fmt;
 use std::sync::LazyLock;
 
@@ -97,6 +99,7 @@ impl State {
 mod go_time {
     use super::*;
     const ZERO: &str = "0001-01-01T00:00:00Z";
+    const ZERO_TIME: DateTime<Utc> = DateTime::from_timestamp(-62_135_596_800, 0).unwrap();
     pub fn serialize<S: serde::Serializer>(
         value: &Option<DateTime<Utc>>,
         serializer: S,
@@ -110,7 +113,7 @@ mod go_time {
         deserializer: D,
     ) -> Result<Option<DateTime<Utc>>, D::Error> {
         let value = Option::<DateTime<Utc>>::deserialize(deserializer)?;
-        Ok(value.filter(|time| time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true) != ZERO))
+        Ok(value.filter(|time| *time != ZERO_TIME))
     }
 }
 
@@ -704,8 +707,11 @@ fn strip_sip_scheme(text: &str) -> &str {
     }
 }
 
-fn path_unescape(text: &str) -> Option<Vec<u8>> {
+fn path_unescape(text: &str) -> Option<Cow<'_, [u8]>> {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Some(Cow::Borrowed(bytes));
+    }
     let mut result = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -719,7 +725,7 @@ fn path_unescape(text: &str) -> Option<Vec<u8>> {
             i += 1;
         }
     }
-    Some(result)
+    Some(Cow::Owned(result))
 }
 
 pub fn is_dtmf_digit(digit: char) -> bool {
@@ -764,7 +770,9 @@ pub fn peer_display(uri: &str) -> String {
     )
 }
 
-fn parse_caller_address(raw: &str) -> Option<(Vec<u8>, String)> {
+type CallerAddress<'a> = (Cow<'a, [u8]>, Cow<'a, str>);
+
+fn parse_caller_address(raw: &str) -> Option<CallerAddress<'_>> {
     let mut text = raw.trim();
     if text.is_empty() || text.chars().count() > MAX_PEER_INPUT_LENGTH {
         return None;
@@ -787,7 +795,7 @@ fn parse_caller_address(raw: &str) -> Option<(Vec<u8>, String)> {
     if user.is_empty() {
         return None;
     }
-    Some((user, simple_lowercase(host)))
+    Some((user, lowercase_host(host)))
 }
 
 fn address_number(user: &[u8], country_code: &str) -> String {
@@ -806,13 +814,13 @@ pub fn normalize_caller_number(user: &str, country_code: &str) -> String {
     }) {
         return String::new();
     }
-    let mut number: String = user
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '(' | ')' | '.' | '-'))
-        .collect();
-    if number.starts_with("00") {
-        number = format!("+{}", &number[2..]);
-    }
+    let kept = || {
+        user.bytes()
+            .filter(|c| !matches!(c, b' ' | b'(' | b')' | b'.' | b'-'))
+    };
+    let mut leading = kept();
+    let (first, second) = (leading.next(), leading.next());
+    let length = kept().count();
     let country = country_code
         .trim()
         .strip_prefix('+')
@@ -820,13 +828,17 @@ pub fn normalize_caller_number(user: &str, country_code: &str) -> String {
     let valid = (1..=3).contains(&country.len())
         && !country.starts_with('0')
         && country.bytes().all(|c| c.is_ascii_digit());
-    if valid
-        && number.len() >= 7
-        && number.starts_with('0')
-        && matches!(number.as_bytes()[1], b'1'..=b'9')
-    {
-        number = format!("+{country}{}", &number[1..]);
-    }
+    let (prefix, skip) = if first == Some(b'0') && second == Some(b'0') {
+        ("", 2)
+    } else if valid && length >= 7 && first == Some(b'0') && matches!(second, Some(b'1'..=b'9')) {
+        (country, 1)
+    } else {
+        return kept().map(char::from).collect();
+    };
+    let mut number = String::with_capacity(1 + prefix.len() + length - skip);
+    number.push('+');
+    number.push_str(prefix);
+    number.extend(kept().skip(skip).map(char::from));
     number
 }
 
@@ -837,76 +849,118 @@ fn is_international_number(number: &str) -> bool {
         && number.as_bytes()[1..].iter().all(u8::is_ascii_digit)
 }
 
-pub fn contact_name(contacts: &[Contact], target: &str, country_code: &str) -> Option<String> {
-    let Some((user, host)) = parse_caller_address(target) else {
-        if target.contains('@') {
-            return None;
-        }
-        let number = normalize_caller_number(target.trim(), country_code);
-        if number.is_empty() {
-            return None;
-        }
-        let mut found: Option<String> = None;
-        for contact in contacts {
-            let Some((user, _)) = parse_caller_address(&contact.uri) else {
-                continue;
-            };
-            if address_number(&user, country_code) != number {
-                continue;
-            }
-            let name = clamp_text(&contact.name, MAX_PEER_DISPLAY_LENGTH)
-                .trim()
-                .to_owned();
-            if name.is_empty() {
-                continue;
-            }
-            if found.as_ref().is_some_and(|previous| previous != &name) {
-                return None;
-            }
-            found = Some(name);
-        }
-        return found;
-    };
-    let number = address_number(&user, country_code);
-    let mut best_score = 0;
-    let mut best_name = String::new();
-    let mut ambiguous = false;
-    for contact in contacts {
-        let Some((other_user, other_host)) = parse_caller_address(&contact.uri) else {
-            continue;
-        };
-        let score = if user == other_user && host == other_host {
-            3
-        } else if !number.is_empty() && number == address_number(&other_user, country_code) {
-            if host == other_host {
-                2
-            } else if is_international_number(&number) {
-                1
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        if score == 0 || score < best_score {
-            continue;
-        }
-        let name = clamp_text(&contact.name, MAX_PEER_DISPLAY_LENGTH)
-            .trim()
-            .to_owned();
-        if score > best_score {
-            best_score = score;
-            best_name = name;
-            ambiguous = false;
-        } else if name != best_name {
-            ambiguous = true;
-        }
-    }
-    if best_name.is_empty() || ambiguous {
-        None
+struct ParsedContact<'a> {
+    user: Cow<'a, [u8]>,
+    host: Cow<'a, str>,
+    number: String,
+    name: Cow<'a, str>,
+}
+
+fn parse_contacts<'a>(contacts: &'a [Contact], country_code: &str) -> Vec<ParsedContact<'a>> {
+    contacts
+        .iter()
+        .filter_map(|contact| {
+            let (user, host) = parse_caller_address(&contact.uri)?;
+            Some(ParsedContact {
+                number: address_number(&user, country_code),
+                user,
+                host,
+                name: contact_display_name(&contact.name),
+            })
+        })
+        .collect()
+}
+
+// Equals `clamp_text(name, MAX_PEER_DISPLAY_LENGTH).trim()`, borrowed when clamping changes nothing.
+fn contact_display_name(name: &str) -> Cow<'_, str> {
+    if name.chars().nth(MAX_PEER_DISPLAY_LENGTH).is_none() && !name.chars().any(char::is_control) {
+        Cow::Borrowed(name.trim())
     } else {
-        Some(best_name)
+        Cow::Owned(clamp_text(name, MAX_PEER_DISPLAY_LENGTH).trim().to_owned())
     }
+}
+
+enum ContactLookup<'a> {
+    Address {
+        user: Cow<'a, [u8]>,
+        host: Cow<'a, str>,
+        number: String,
+    },
+    Number(String),
+}
+
+fn parse_contact_lookup<'a>(target: &'a str, country_code: &str) -> Option<ContactLookup<'a>> {
+    match parse_caller_address(target) {
+        Some((user, host)) => Some(ContactLookup::Address {
+            number: address_number(&user, country_code),
+            user,
+            host,
+        }),
+        None if target.contains('@') => None,
+        None => {
+            let number = normalize_caller_number(target.trim(), country_code);
+            (!number.is_empty()).then_some(ContactLookup::Number(number))
+        }
+    }
+}
+
+fn find_contact_name<'c>(
+    lookup: &ContactLookup<'_>,
+    contacts: &'c [ParsedContact<'_>],
+) -> Option<&'c str> {
+    match lookup {
+        ContactLookup::Number(number) => {
+            let mut found: Option<&str> = None;
+            for contact in contacts {
+                let name: &str = &contact.name;
+                if contact.number != *number || name.is_empty() {
+                    continue;
+                }
+                if found.is_some_and(|previous| previous != name) {
+                    return None;
+                }
+                found = Some(name);
+            }
+            found
+        }
+        ContactLookup::Address { user, host, number } => {
+            let mut best_score = 0;
+            let mut best_name = "";
+            let mut ambiguous = false;
+            for contact in contacts {
+                let score = if *user == contact.user && *host == contact.host {
+                    3
+                } else if !number.is_empty() && *number == contact.number {
+                    if *host == contact.host {
+                        2
+                    } else if is_international_number(number) {
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                if score == 0 || score < best_score {
+                    continue;
+                }
+                let name: &str = &contact.name;
+                if score > best_score {
+                    best_score = score;
+                    best_name = name;
+                    ambiguous = false;
+                } else if name != best_name {
+                    ambiguous = true;
+                }
+            }
+            (!best_name.is_empty() && !ambiguous).then_some(best_name)
+        }
+    }
+}
+
+pub fn contact_name(contacts: &[Contact], target: &str, country_code: &str) -> Option<String> {
+    let lookup = parse_contact_lookup(target, country_code)?;
+    find_contact_name(&lookup, &parse_contacts(contacts, country_code)).map(str::to_owned)
 }
 
 pub fn caller_name(contacts: &[Contact], uri: &str, display: &str, country_code: &str) -> String {
@@ -927,23 +981,33 @@ pub fn resolve_history_peers(
     contacts: &[Contact],
     country_code: &str,
 ) -> Vec<HistoryEntry> {
+    let parsed = parse_contacts(contacts, country_code);
     entries
         .iter()
-        .cloned()
-        .map(|mut entry| {
-            if let Some(name) = contact_name(contacts, &entry.target, country_code) {
-                entry.peer = name;
+        .map(|entry| {
+            let peer = parse_contact_lookup(&entry.target, country_code)
+                .and_then(|lookup| find_contact_name(&lookup, &parsed))
+                .map_or_else(|| entry.peer.clone(), str::to_owned);
+            HistoryEntry {
+                peer,
+                target: entry.target.clone(),
+                ..*entry
             }
-            entry
         })
         .collect()
 }
 
-fn simple_lowercase(text: &str) -> String {
-    // Go uses one-code-point case mappings, not contextual or expanding mappings.
-    text.chars()
-        .map(|c| c.to_lowercase().next().unwrap())
-        .collect()
+// Go uses one-code-point case mappings, not contextual or expanding mappings.
+fn simple_lowercase(c: char) -> char {
+    c.to_lowercase().next().unwrap()
+}
+
+fn lowercase_host(host: &str) -> Cow<'_, str> {
+    if host.chars().all(|c| simple_lowercase(c) == c) {
+        Cow::Borrowed(host)
+    } else {
+        Cow::Owned(host.chars().map(simple_lowercase).collect())
+    }
 }
 
 static LETTER_OR_DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\p{L}\p{Nd}]$").unwrap());
@@ -953,8 +1017,13 @@ fn is_letter_or_digit(c: char) -> bool {
 }
 
 pub fn fuzzy_score(needle: &str, text: &str) -> i32 {
-    let query: Vec<char> = simple_lowercase(needle.trim()).chars().collect();
-    let haystack: Vec<char> = simple_lowercase(text).chars().collect();
+    let query: Vec<char> = needle.trim().chars().map(simple_lowercase).collect();
+    let haystack: Vec<char> = text.chars().map(simple_lowercase).collect();
+    fuzzy_score_chars(&query, &haystack)
+}
+
+// Both arguments are already lowercased with `simple_lowercase`.
+fn fuzzy_score_chars(query: &[char], haystack: &[char]) -> i32 {
     if query.is_empty() {
         return 0;
     }
@@ -993,24 +1062,38 @@ pub fn fuzzy_score(needle: &str, text: &str) -> i32 {
     score - haystack.len().min(50) as i32
 }
 
-pub fn filter_contacts(contacts: &[Contact], query: &str) -> Vec<Contact> {
-    if query.trim().is_empty() {
-        return contacts.to_vec();
+pub fn filter_contact_indices(contacts: &[Contact], query: &str) -> Vec<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return (0..contacts.len()).collect();
     }
-    let mut scored: Vec<_> = contacts
-        .iter()
-        .filter_map(|contact| {
-            let score = fuzzy_score(query, &contact.name)
-                .max(fuzzy_score(
-                    query,
-                    &format!("{} {}", contact.uri, contact.name),
-                ))
-                .max(fuzzy_score(query, &contact.uri) - 10);
-            (score >= 0).then_some((score, contact.clone()))
-        })
-        .collect();
-    scored.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    scored.into_iter().map(|(_, contact)| contact).collect()
+    let query: Vec<char> = query.chars().map(simple_lowercase).collect();
+    // One buffer holds "{uri} {name}"; the uri and the name are slices of it.
+    let mut haystack = Vec::new();
+    let mut scored = Vec::new();
+    for (index, contact) in contacts.iter().enumerate() {
+        haystack.clear();
+        haystack.extend(contact.uri.chars().map(simple_lowercase));
+        let uri_length = haystack.len();
+        haystack.push(' ');
+        haystack.extend(contact.name.chars().map(simple_lowercase));
+        let score = fuzzy_score_chars(&query, &haystack[uri_length + 1..])
+            .max(fuzzy_score_chars(&query, &haystack))
+            .max(fuzzy_score_chars(&query, &haystack[..uri_length]) - 10);
+        if score >= 0 {
+            scored.push((score, index));
+        }
+    }
+    // The stable sort keeps the contact order for equal scores.
+    scored.sort_by_key(|&(score, _)| Reverse(score));
+    scored.into_iter().map(|(_, index)| index).collect()
+}
+
+pub fn filter_contacts(contacts: &[Contact], query: &str) -> Vec<Contact> {
+    filter_contact_indices(contacts, query)
+        .into_iter()
+        .map(|index| contacts[index].clone())
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1397,6 +1480,150 @@ mod tests {
         assert_eq!(fuzzy_score("same", "SAME"), 1000);
         assert_eq!(fuzzy_score("", "text"), 0);
         assert_eq!(fuzzy_score("query", ""), -1);
+    }
+
+    #[test]
+    fn contact_indices_match_the_allocating_filter() {
+        // The filter as it was before the scratch buffer, kept as a reference.
+        fn reference(contacts: &[Contact], query: &str) -> Vec<Contact> {
+            if query.trim().is_empty() {
+                return contacts.to_vec();
+            }
+            let mut scored: Vec<_> = contacts
+                .iter()
+                .filter_map(|contact| {
+                    let score = fuzzy_score(query, &contact.name)
+                        .max(fuzzy_score(
+                            query,
+                            &format!("{} {}", contact.uri, contact.name),
+                        ))
+                        .max(fuzzy_score(query, &contact.uri) - 10);
+                    (score >= 0).then_some((score, contact.clone()))
+                })
+                .collect();
+            scored.sort_by_key(|entry| Reverse(entry.0));
+            scored.into_iter().map(|(_, contact)| contact).collect()
+        }
+        let contacts = [
+            contact("sip:201@pbx", "Support"),
+            contact("sip:202@pbx", "Sam Porter"),
+            contact("sip:support@example.com", "Desk"),
+            contact("sip:203@pbx", "Same"),
+            contact("sip:204@pbx", "Same"),
+            contact("sip:İlker@pbx", "ΟΣ"),
+            contact("sip:205@pbx", ""),
+            contact("", "Empty Address"),
+        ];
+        for query in [
+            "", "   ", "support", " SUPT ", "same", "20", "pbx 2", "i", "οσ", "e", "zzz", " ",
+        ] {
+            let indices = filter_contact_indices(&contacts, query);
+            let mapped: Vec<_> = indices.iter().map(|&i| contacts[i].clone()).collect();
+            assert_eq!(mapped, reference(&contacts, query), "{query:?}");
+            assert_eq!(filter_contacts(&contacts, query), mapped, "{query:?}");
+        }
+        assert_eq!(
+            filter_contact_indices(&contacts, " "),
+            (0..contacts.len()).collect::<Vec<_>>()
+        );
+        assert_eq!(filter_contact_indices(&contacts, "same")[..2], [3_usize, 4]);
+        assert!(filter_contact_indices(&[], "same").is_empty());
+    }
+
+    #[test]
+    fn history_resolution_matches_contact_name() {
+        let contacts = [
+            contact("sip:201@pbx", "Anna"),
+            contact("sip:+4930123456@one", "Bob"),
+            contact("sip:004930123456@two", "Carl"),
+            contact("sip:030555123@pbx", "Dora"),
+            contact("sip:+4930555123@trunk", "Dora"),
+            contact("sip:%FF@HOST", "Bytes"),
+            contact("sip:alice@example.com", "  "),
+            contact("invalid", "Nobody"),
+            contact("sip:202@pbx", &format!("<Eve>\n{}", "x".repeat(100))),
+        ];
+        let targets = [
+            "sip:201@pbx",
+            "sips:201@PBX;transport=tls",
+            "sip:201@other",
+            "sip:+4930123456@one",
+            "sip:+4930123456@trunk",
+            "+4930123456",
+            "030123456",
+            "030555123",
+            "sip:+4930555123@elsewhere",
+            "sip:%FF@host",
+            "sip:%FE@host",
+            "sip:alice@example.com",
+            "sip:202@pbx",
+            "201",
+            "user@",
+            "",
+        ];
+        let entries: Vec<_> = targets
+            .iter()
+            .map(|target| HistoryEntry {
+                direction: CallDirection::Incoming,
+                outcome: CallOutcome::Missed,
+                peer: "Provider".into(),
+                target: (*target).into(),
+                started_at: Some(at()),
+                connected_at: None,
+                ended_at: Some(at()),
+            })
+            .collect();
+        for country in ["49", ""] {
+            for ordered in [contacts.to_vec(), contacts.iter().rev().cloned().collect()] {
+                let resolved = resolve_history_peers(&entries, &ordered, country);
+                assert_eq!(resolved.len(), entries.len());
+                for (entry, resolved) in entries.iter().zip(&resolved) {
+                    let expected = contact_name(&ordered, &entry.target, country)
+                        .unwrap_or_else(|| entry.peer.clone());
+                    assert_eq!(resolved.peer, expected, "{} {country}", entry.target);
+                    assert_eq!(
+                        HistoryEntry {
+                            peer: entry.peer.clone(),
+                            ..resolved.clone()
+                        },
+                        *entry
+                    );
+                }
+            }
+        }
+        let resolved = resolve_history_peers(&entries, &contacts, "49");
+        let peers: Vec<_> = resolved.iter().map(|entry| entry.peer.as_str()).collect();
+        assert_eq!(&peers[..4], ["Anna", "Anna", "Provider", "Bob"]);
+        assert_eq!(
+            &peers[4..9],
+            ["Provider", "Provider", "Provider", "Dora", "Dora"]
+        );
+        assert_eq!(&peers[9..12], ["Bytes", "Provider", "Provider"]);
+        assert_eq!(peers[12].chars().count(), MAX_PEER_DISPLAY_LENGTH);
+        assert_eq!(&peers[13..], ["Anna", "Provider", "Provider"]);
+    }
+
+    #[test]
+    fn address_parsing_borrows_when_nothing_changes() {
+        assert!(matches!(path_unescape("201"), Some(Cow::Borrowed(b"201"))));
+        assert!(matches!(path_unescape("%2B1"), Some(Cow::Owned(ref bytes)) if bytes == b"+1"));
+        assert!(path_unescape("%2").is_none());
+        let (user, host) = parse_caller_address("sip:201@pbx").unwrap();
+        assert!(matches!(user, Cow::Borrowed(b"201")));
+        assert!(matches!(host, Cow::Borrowed("pbx")));
+        let (_, host) = parse_caller_address("sip:201@PBX").unwrap();
+        assert!(matches!(host, Cow::Owned(ref host) if host == "pbx"));
+        for (user, country, expected) in [
+            ("0049 30-123456", "49", "+4930123456"),
+            ("00", "49", "+"),
+            ("030 123.456", "+49", "+4930123456"),
+            ("030123", "49", "030123"),
+            ("0030123456", "49", "+30123456"),
+            ("+49 (30) 123", "49", "+4930123"),
+            ("201", "49", "201"),
+        ] {
+            assert_eq!(normalize_caller_number(user, country), expected, "{user}");
+        }
     }
 
     #[test]
@@ -1986,6 +2213,12 @@ mod tests {
         let zero: HistoryEntry =
             serde_json::from_str(r#"{"connected_at":"0001-01-01T01:00:00+01:00"}"#).unwrap();
         assert!(zero.connected_at.is_none());
+        let not_zero: HistoryEntry =
+            serde_json::from_str(r#"{"connected_at":"0001-01-01T00:00:00.5Z"}"#).unwrap();
+        assert_eq!(
+            not_zero.connected_at,
+            Some(DateTime::<Utc>::from_timestamp(-62_135_596_800, 500_000_000).unwrap())
+        );
         assert!(serde_json::from_str::<HistoryEntry>(r#"{"unexpected":true}"#).is_err());
         let mut value = serde_json::to_value(&entry).unwrap();
         value["started_at"] = "2026-02-03T05:05:06.123456789+01:00".into();

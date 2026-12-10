@@ -27,3 +27,8 @@ tempfile = "3"
 [profile.dev]
 debug = 0
 incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

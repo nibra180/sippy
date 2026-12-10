@@ -3,11 +3,13 @@ use chrono::{DateTime, Utc};
 use std::{
     collections::VecDeque,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
+    task::{Context as TaskContext, Poll, Waker},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -148,6 +150,93 @@ const REQUEST_CAPACITY: usize = 32;
 const EFFECT_CAPACITY: usize = 8;
 const WORKER_TICK: Duration = Duration::from_millis(20);
 const VOLUME_POLL: Duration = Duration::from_secs(1);
+/// How often the worker checks whether the published clock is stale.
+const CLOCK_CHECK: Duration = Duration::from_millis(250);
+const EFFECT_STACK_SIZE: usize = 256 * 1024;
+
+/// Wakes UI tasks when the worker publishes a new snapshot or the session stops.
+struct RevisionNotifier {
+    revision: AtomicU64,
+    stopping: Arc<AtomicBool>,
+    next_waiter: AtomicU64,
+    /// Registered waiters by id. `wake` drains the list; each waiter registers again on poll.
+    wakers: Mutex<Vec<(u64, Waker)>>,
+}
+
+impl RevisionNotifier {
+    fn new(stopping: Arc<AtomicBool>) -> Self {
+        Self {
+            revision: AtomicU64::new(0),
+            stopping,
+            next_waiter: AtomicU64::new(0),
+            wakers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn ready(&self, seen: u64) -> Option<u64> {
+        let current = self.revision.load(Ordering::Acquire);
+        (current != seen || self.stopping.load(Ordering::Acquire)).then_some(current)
+    }
+
+    fn register(&self, id: u64, waker: &Waker) {
+        let mut wakers = self
+            .wakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match wakers.iter_mut().find(|(waiter, _)| *waiter == id) {
+            Some((_, registered)) => registered.clone_from(waker),
+            None => wakers.push((id, waker.clone())),
+        }
+    }
+
+    fn unregister(&self, id: u64) {
+        self.wakers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(waiter, _)| *waiter != id);
+    }
+
+    fn wake(&self) {
+        let wakers = std::mem::take(
+            &mut *self
+                .wakers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        for (_, waker) in wakers {
+            waker.wake();
+        }
+    }
+}
+
+/// Resolves with the current revision once it differs from `seen` or the session stops.
+pub struct RevisionWait {
+    notifier: Arc<RevisionNotifier>,
+    seen: u64,
+    id: u64,
+}
+
+impl Future for RevisionWait {
+    type Output = u64;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<u64> {
+        if let Some(current) = self.notifier.ready(self.seen) {
+            return Poll::Ready(current);
+        }
+        self.notifier.register(self.id, cx.waker());
+        // A publish between the first check and registration would otherwise be lost.
+        match self.notifier.ready(self.seen) {
+            Some(current) => Poll::Ready(current),
+            None => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for RevisionWait {
+    fn drop(&mut self) {
+        self.notifier.unregister(self.id);
+    }
+}
 
 struct Request {
     action: Action,
@@ -166,7 +255,8 @@ impl Request {
 pub struct SessionHandle {
     requests: mpsc::SyncSender<Request>,
     stopping: Arc<AtomicBool>,
-    snapshot: Arc<Mutex<Snapshot>>,
+    snapshot: Arc<Mutex<Arc<Snapshot>>>,
+    notifier: Arc<RevisionNotifier>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -194,16 +284,18 @@ impl SessionHandle {
         if config.sip_trace && config.log_path.is_none() {
             bail!("session: SIP trace requires a log path");
         }
-        let snapshot = Arc::new(Mutex::new(Snapshot::empty(now())));
+        let snapshot = Arc::new(Mutex::new(Arc::new(Snapshot::empty(now()))));
         let (requests, receiver) = mpsc::sync_channel(REQUEST_CAPACITY);
         let (started, startup) = mpsc::sync_channel(1);
         let stopping = Arc::new(AtomicBool::new(false));
+        let notifier = Arc::new(RevisionNotifier::new(stopping.clone()));
         let worker_stopping = stopping.clone();
         let published = Arc::clone(&snapshot);
+        let worker_notifier = Arc::clone(&notifier);
         let worker = thread::Builder::new()
             .name("sip-session".into())
-            .spawn(
-                move || match Worker::start(config, factory, store, now, published) {
+            .spawn(move || {
+                match Worker::start(config, factory, store, now, published, worker_notifier) {
                     Ok(mut worker) => {
                         if started.send(Ok(())).is_ok() {
                             worker.run(receiver, worker_stopping);
@@ -214,14 +306,15 @@ impl SessionHandle {
                     Err(error) => {
                         let _ = started.send(Err(error));
                     }
-                },
-            )
+                }
+            })
             .context("session: spawn worker")?;
         match startup.recv_timeout(OPERATION_TIMEOUT) {
             Ok(Ok(())) => Ok(Self {
                 requests,
                 stopping,
                 snapshot,
+                notifier,
                 worker: Some(worker),
             }),
             result => {
@@ -240,11 +333,33 @@ impl SessionHandle {
         }
     }
 
+    /// Owned copy for callers that modify or keep the snapshot.
     pub fn snapshot(&self) -> Snapshot {
-        self.snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        (*self.shared_snapshot()).clone()
+    }
+
+    /// The published snapshot without copying it. Unchanged until the next revision.
+    pub fn shared_snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(
+            &self
+                .snapshot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
+    /// Revision of the latest published snapshot.
+    pub fn revision(&self) -> u64 {
+        self.notifier.revision.load(Ordering::Acquire)
+    }
+
+    /// Resolves once a revision other than `seen` is published or shutdown starts.
+    pub fn wait_for_revision(&self, seen: u64) -> RevisionWait {
+        RevisionWait {
+            id: self.notifier.next_waiter.fetch_add(1, Ordering::Relaxed),
+            notifier: Arc::clone(&self.notifier),
+            seen,
+        }
     }
 
     /// Enqueues without waiting for I/O. A full queue returns an error immediately.
@@ -304,12 +419,13 @@ impl SessionHandle {
     /// Requests stop even when the action queue is full; safe for panic cleanup.
     pub fn request_shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
+        self.notifier.wake();
     }
 
     fn terminal_result(&self) -> Result<()> {
-        let terminal = self.snapshot();
+        let terminal = self.shared_snapshot();
         if !terminal.last_error.is_empty() {
-            bail!(terminal.last_error);
+            bail!(terminal.last_error.clone());
         }
         Ok(())
     }
@@ -445,6 +561,7 @@ impl EffectLane {
             }
             match thread::Builder::new()
                 .name("sip-desktop-effect".into())
+                .stack_size(EFFECT_STACK_SIZE)
                 .spawn(move || job.task.run(job.adapter))
             {
                 Ok(handle) => self.active = Some((generation, handle)),
@@ -495,7 +612,13 @@ struct Worker {
     store: Box<dyn SessionStore>,
     now: Clock,
     current: Snapshot,
-    published: Arc<Mutex<Snapshot>>,
+    published: Arc<Mutex<Arc<Snapshot>>>,
+    notifier: Arc<RevisionNotifier>,
+    /// History with contact names applied; valid while `history_dirty` is false.
+    resolved_history: Vec<HistoryEntry>,
+    history_dirty: bool,
+    /// `current.account` with display fields clamped once per load.
+    published_account: Account,
     ringtone: String,
     effects: Effects,
     watch_output_volume: bool,
@@ -508,7 +631,8 @@ impl Worker {
         mut factory: BackendFactory,
         mut store: Box<dyn SessionStore>,
         now: Clock,
-        published: Arc<Mutex<Snapshot>>,
+        published: Arc<Mutex<Arc<Snapshot>>>,
+        notifier: Arc<RevisionNotifier>,
     ) -> Result<Self> {
         let mut current = Snapshot::empty(now());
         current.contacts = store.contacts().context("session: load contacts")?;
@@ -518,6 +642,7 @@ impl Worker {
         let ringtone = ringtone_selection(&current.audio_config).to_owned();
         let backend = factory(&config).context("session: start baresip")?;
         current.running = true;
+        let published_account = clamp_account(&current.account);
         let mut worker = Self {
             config,
             factory,
@@ -526,6 +651,10 @@ impl Worker {
             now,
             current,
             published,
+            notifier,
+            resolved_history: Vec::new(),
+            history_dirty: true,
+            published_account,
             ringtone,
             effects: Effects::default(),
             watch_output_volume: false,
@@ -546,24 +675,85 @@ impl Worker {
         self.current.revision = self.current.revision.wrapping_add(1);
         self.current.ringtone_restart_required =
             self.ringtone != ringtone_selection(&self.current.audio_config);
-        let mut snapshot = self.current.clone();
-        snapshot.history = domain::resolve_history_peers(
-            &snapshot.history,
-            &snapshot.contacts,
-            &self.config.country_calling_code,
-        );
-        for field in [
-            &mut snapshot.account.server,
-            &mut snapshot.account.username,
-            &mut snapshot.account.domain,
-            &mut snapshot.account.login,
-        ] {
-            *field = domain::clamp_text(field, crate::storage::MAX_FIELD_LENGTH);
+        if self.history_dirty {
+            self.resolved_history = domain::resolve_history_peers(
+                &self.current.history,
+                &self.current.contacts,
+                &self.config.country_calling_code,
+            );
+            self.history_dirty = false;
         }
-        *self
-            .published
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = snapshot;
+        let current = &self.current;
+        let snapshot = Arc::new(Snapshot {
+            state: current.state.clone(),
+            contacts: current.contacts.clone(),
+            audio_nodes: current.audio_nodes.clone(),
+            audio_config: current.audio_config.clone(),
+            ringtone_restart_required: current.ringtone_restart_required,
+            output_volume: current.output_volume,
+            account: self.published_account.clone(),
+            history: self.resolved_history.clone(),
+            running: current.running,
+            last_error: current.last_error.clone(),
+            revision: current.revision,
+            now: current.now,
+        });
+        let revision = snapshot.revision;
+        // Drop the previous snapshot outside the lock.
+        let previous = std::mem::replace(
+            &mut *self
+                .published
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+            snapshot,
+        );
+        drop(previous);
+        self.notifier.revision.store(revision, Ordering::Release);
+        self.notifier.wake();
+    }
+
+    /// Publishes a failed request, or a successful one that has not published its final state.
+    fn finish_request(&mut self, published: u64, error: Option<anyhow::Error>) {
+        let failed = error.is_some();
+        if let Some(error) = error {
+            self.record_error(error);
+        }
+        if failed || self.current.revision == published {
+            self.publish();
+        }
+    }
+
+    /// The clock only changes visible text during an active call (seconds) or at midnight.
+    fn clock_is_stale(&self) -> bool {
+        let now = (self.now)();
+        if self.current.state.call_state == domain::CallState::Active {
+            return now.timestamp() != self.current.now.timestamp();
+        }
+        let day = |time: DateTime<Utc>| time.with_timezone(&chrono::Local).date_naive();
+        day(now) != day(self.current.now)
+    }
+
+    fn poll_output_volume(&mut self) {
+        let volume = self.current.output_volume;
+        let error = self
+            .refresh_output_volume()
+            .err()
+            .map(|error| format!("{error:#}"));
+        let mut changed = self.current.output_volume != volume;
+        if let Some(error) = error
+            && error != self.current.last_error
+        {
+            self.current.last_error = error;
+            changed = true;
+        }
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn set_contacts(&mut self, contacts: Vec<Contact>) {
+        self.current.contacts = contacts;
+        self.history_dirty = true;
     }
 
     fn record_error(&mut self, error: anyhow::Error) {
@@ -594,10 +784,12 @@ impl Worker {
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
+                        // A successful event either changed nothing or was published by
+                        // apply_domain_event after its last state change.
                         if let Err(error) = self.handle_event(raw) {
                             self.record_error(error);
+                            self.publish();
                         }
-                        self.publish();
                     }
                 }
                 Err(error) => {
@@ -626,11 +818,10 @@ impl Worker {
                         continue;
                     }
                     self.current.last_error.clear();
+                    let published = self.current.revision;
                     let result = self.handle_action(request.action);
-                    if let Err(error) = &result {
-                        self.record_error(anyhow!("{error:#}"));
-                    }
-                    self.publish();
+                    let error = result.as_ref().err().map(|error| anyhow!("{error:#}"));
+                    self.finish_request(published, error);
                     if let Some(reply) = request.reply {
                         let _ = reply.send(result);
                     }
@@ -642,14 +833,13 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             if self.watch_output_volume && self.volume_checked.elapsed() >= VOLUME_POLL {
-                if let Err(error) = self.refresh_output_volume() {
-                    self.record_error(error);
-                }
-                self.publish();
+                self.poll_output_volume();
             }
-            if tick.elapsed() >= Duration::from_millis(250) {
-                self.publish();
+            if tick.elapsed() >= CLOCK_CHECK {
                 tick = Instant::now();
+                if self.clock_is_stale() {
+                    self.publish();
+                }
             }
         }
         stopping.store(true, Ordering::Release);
@@ -708,14 +898,16 @@ impl Worker {
                 self.store
                     .add_contact(contact)
                     .context("session: add contact")?;
-                self.current.contacts = self.store.contacts().context("session: read contacts")?;
+                let contacts = self.store.contacts().context("session: read contacts")?;
+                self.set_contacts(contacts);
                 return Ok(());
             }
             Action::RemoveContact(uri) => {
                 self.store
                     .remove_contact(&uri)
                     .context("session: remove contact")?;
-                self.current.contacts = self.store.contacts().context("session: read contacts")?;
+                let contacts = self.store.contacts().context("session: read contacts")?;
+                self.set_contacts(contacts);
                 return Ok(());
             }
             Action::SetAudio { field, name } => return self.select_audio_field(field, name),
@@ -838,6 +1030,7 @@ impl Worker {
             errors.push(error.context("session: persist call history"));
         }
         self.current.history = history;
+        self.history_dirty = true;
         combine_errors(errors)
     }
 
@@ -869,6 +1062,7 @@ impl Worker {
             .store
             .account()
             .context("session: account was written but cannot be read")?;
+        self.published_account = clamp_account(&self.current.account);
         self.effects.invalidate();
         self.current.running = false;
         let dnd = self.current.state.dnd;
@@ -1147,6 +1341,19 @@ struct AudioChange {
     previous_selection: String,
 }
 
+fn clamp_account(account: &Account) -> Account {
+    let mut account = account.clone();
+    for field in [
+        &mut account.server,
+        &mut account.username,
+        &mut account.domain,
+        &mut account.login,
+    ] {
+        *field = domain::clamp_text(field, crate::storage::MAX_FIELD_LENGTH);
+    }
+    account
+}
+
 fn ringtone_selection(config: &AudioConfig) -> &str {
     if config.alert.is_empty() {
         &config.output
@@ -1196,7 +1403,10 @@ fn combine_errors(errors: Vec<anyhow::Error>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::HashMap, sync::Condvar};
+    use std::{
+        collections::HashMap,
+        sync::{Condvar, atomic::AtomicI64},
+    };
 
     #[derive(Default)]
     struct Gate {
@@ -1711,7 +1921,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshots_are_copies_and_clock_updates_are_published() {
+    fn snapshots_are_shared_until_published_and_copies_stay_isolated() {
         let h = Harness::with_memory(MemoryState {
             contacts: vec![Contact {
                 name: "Alice".into(),
@@ -1719,11 +1929,125 @@ mod tests {
             }],
             ..Default::default()
         });
+        let shared = h.session.shared_snapshot();
+        assert!(Arc::ptr_eq(&shared, &h.session.shared_snapshot()));
+        assert_eq!(h.session.revision(), shared.revision);
         let mut copy = h.session.snapshot();
         copy.contacts[0].name = "changed".into();
         assert_eq!(h.session.snapshot().contacts[0].name, "Alice");
         assert_eq!(copy.now, at());
-        h.wait(|snapshot| snapshot.revision > copy.revision);
+        h.action(Action::ToggleDnd).unwrap();
+        let next = h.session.shared_snapshot();
+        assert!(!Arc::ptr_eq(&shared, &next));
+        assert!(next.revision > shared.revision);
+        assert_eq!(h.session.revision(), next.revision);
+        assert_eq!(shared.contacts[0].name, "Alice");
+    }
+
+    fn advancing_clock() -> (Arc<AtomicI64>, Clock) {
+        let seconds = Arc::new(AtomicI64::new(0));
+        let clock = seconds.clone();
+        (
+            seconds,
+            Box::new(move || at() + chrono::Duration::seconds(clock.load(Ordering::Acquire))),
+        )
+    }
+
+    #[test]
+    fn idle_sessions_do_not_republish_but_active_calls_tick_the_clock() {
+        let (seconds, clock) = advancing_clock();
+        let backend = Arc::new(Mutex::new(BackendState {
+            nodes: nodes(),
+            ..Default::default()
+        }));
+        let session = SessionHandle::start_with_dependencies(
+            Config::new("/unused-session-test"),
+            factory(backend.clone()),
+            Box::new(MemoryStore(Arc::new(Mutex::new(MemoryState::default())))),
+            clock,
+        )
+        .unwrap();
+        let idle = session.shared_snapshot();
+        seconds.store(5, Ordering::Release);
+        thread::sleep(CLOCK_CHECK * 3);
+        assert_eq!(session.revision(), idle.revision);
+        assert!(Arc::ptr_eq(&idle, &session.shared_snapshot()));
+
+        session.dispatch_wait(Action::Dial("123".into())).unwrap();
+        backend.lock().unwrap().events.push(BackendEvent {
+            kind: "CALL_ESTABLISHED".into(),
+            id: "tick".into(),
+            peer_uri: "sip:123@example.com".into(),
+            ..Default::default()
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.shared_snapshot().state.call_state != domain::CallState::Active {
+            assert!(Instant::now() < deadline, "call never became active");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let active = session.shared_snapshot();
+        thread::sleep(CLOCK_CHECK * 3);
+        assert_eq!(session.revision(), active.revision);
+        seconds.store(6, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session.shared_snapshot().now != at() + chrono::Duration::seconds(6) {
+            assert!(Instant::now() < deadline, "clock tick was not published");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(session.revision() > active.revision);
+    }
+
+    struct FlagWaker {
+        woken: AtomicBool,
+        thread: thread::Thread,
+    }
+
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.woken.store(true, Ordering::Release);
+            self.thread.unpark();
+        }
+    }
+
+    fn flag_waker() -> (Arc<FlagWaker>, Waker) {
+        let flag = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+            thread: thread::current(),
+        });
+        (flag.clone(), Waker::from(flag))
+    }
+
+    fn poll_once(wait: &mut RevisionWait, waker: &Waker) -> Poll<u64> {
+        Pin::new(wait).poll(&mut TaskContext::from_waker(waker))
+    }
+
+    #[test]
+    fn revision_waits_wake_on_publish_and_on_shutdown() {
+        let h = Harness::new();
+        let seen = h.session.revision();
+        let (flag, waker) = flag_waker();
+        let mut wait = h.session.wait_for_revision(seen);
+        assert_eq!(poll_once(&mut wait, &waker), Poll::Pending);
+        h.session.dispatch(Action::ToggleDnd).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !flag.woken.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "publish did not wake the waiter");
+            thread::park_timeout(Duration::from_millis(10));
+        }
+        let Poll::Ready(revision) = poll_once(&mut wait, &waker) else {
+            panic!("woken waiter was not ready");
+        };
+        assert!(revision > seen);
+        assert_eq!(h.session.shared_snapshot().revision, revision);
+        drop(wait);
+        assert!(h.session.notifier.wakers.lock().unwrap().is_empty());
+
+        let (flag, waker) = flag_waker();
+        let mut wait = h.session.wait_for_revision(h.session.revision());
+        assert_eq!(poll_once(&mut wait, &waker), Poll::Pending);
+        h.session.request_shutdown();
+        assert!(flag.woken.load(Ordering::Acquire));
+        assert!(poll_once(&mut wait, &waker).is_ready());
     }
 
     fn worker_harness(
@@ -1739,7 +2063,8 @@ mod tests {
             factory(backend.clone()),
             Box::new(MemoryStore(store.clone())),
             Box::new(at),
-            Arc::new(Mutex::new(Snapshot::empty(at()))),
+            Arc::new(Mutex::new(Arc::new(Snapshot::empty(at())))),
+            Arc::new(RevisionNotifier::new(Arc::new(AtomicBool::new(false)))),
         )
         .unwrap();
         (worker, backend, store)

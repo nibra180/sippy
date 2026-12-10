@@ -52,10 +52,31 @@ struct Options {
 }
 
 fn main() {
+    configure_process_memory();
     env_logger::init();
     if let Err(error) = run() {
         eprintln!("sippy: {error:#}");
         std::process::exit(1);
+    }
+}
+
+fn configure_process_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `mallopt` is called at process startup before spawning threads to
+    // cap glibc malloc arenas and reduce multi-threaded heap fragmentation.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+
+    // Sippy draws no vector paths, so skipping GPUI's 4x MSAA path intermediate
+    // texture avoids ~11-45 MiB of unused GPU/unified memory while still letting
+    // users override `ZED_PATH_SAMPLE_COUNT`.
+    if std::env::var_os("ZED_PATH_SAMPLE_COUNT").is_none() {
+        // SAFETY: Runs at process startup in `main()` before any secondary threads
+        // are spawned.
+        unsafe {
+            std::env::set_var("ZED_PATH_SAMPLE_COUNT", "1");
+        }
     }
 }
 

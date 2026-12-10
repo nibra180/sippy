@@ -25,6 +25,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(10);
 const VOLUME_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_SINK: &str = "@DEFAULT_AUDIO_SINK@";
 const MAX_EVENT: usize = 64 * 1024;
 const MAX_EVENTS: usize = 64;
 
@@ -117,6 +118,8 @@ pub struct RealBackend {
     supervisor: Option<JoinHandle<()>>,
     listener: Option<JoinHandle<()>>,
     owner: String,
+    /// Output sink node IDs by name from the last `wpctl list audio` or `wpctl list audio sinks`.
+    sink_ids: HashMap<String, u32>,
 }
 
 pub struct RealDesktopEffects {
@@ -327,6 +330,7 @@ impl RealBackend {
             supervisor: Some(supervisor),
             listener: Some(listener),
             owner: String::new(),
+            sink_ids: HashMap::new(),
         };
         let bus = Proxy::new(&backend.connection, BUS, BUS_PATH, BUS)?;
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -455,7 +459,18 @@ impl Backend for RealBackend {
     fn discover_audio(&mut self) -> Result<Vec<Node>> {
         let deadline =
             Instant::now() + Duration::from_secs(5).min(command_timeout(&self.connection));
-        discover_audio_with(|args| run_command("wpctl", args, deadline, 256 * 1024))
+        let mut sink_ids = None;
+        let nodes = discover_audio_with(|args| {
+            let text = run_command("wpctl", args, deadline, 256 * 1024)?;
+            if *args == ["list", "audio"] {
+                sink_ids = Some(output_sink_ids(&text)?);
+            }
+            Ok(text)
+        })?;
+        if let Some(sink_ids) = sink_ids {
+            self.sink_ids = sink_ids;
+        }
+        Ok(nodes)
     }
 
     fn notify(&mut self, summary: &str, body: &str) -> Result<()> {
@@ -479,18 +494,9 @@ impl Backend for RealBackend {
     }
 
     fn output_volume(&mut self, output: &str) -> Result<Option<f32>> {
-        let Some(id) = self.output_sink_id(output)? else {
-            return Ok(None);
-        };
-        let deadline = Instant::now() + VOLUME_TIMEOUT.min(command_timeout(&self.connection));
-        let text = run_command(
-            "wpctl",
-            &["get-volume", &id.to_string()],
-            deadline,
-            16 * 1024,
-        )
-        .context("audio: read output volume")?;
-        Ok(Some(parse_output_volume(&text)?))
+        self.output_wpctl(output, "get-volume", &[], "audio: read output volume")?
+            .map(|text| parse_output_volume(&text))
+            .transpose()
     }
 
     fn set_output_volume(&mut self, output: &str, volume: f32) -> Result<()> {
@@ -498,43 +504,113 @@ impl Backend for RealBackend {
             volume.is_finite() && (0.0..=1.0).contains(&volume),
             "audio: volume out of range"
         );
-        let id = self
-            .output_sink_id(output)?
-            .ok_or_else(|| anyhow!("audio: selected output is unavailable"))?;
-        let deadline = Instant::now() + VOLUME_TIMEOUT.min(command_timeout(&self.connection));
-        run_command(
-            "wpctl",
-            &["set-volume", &id.to_string(), &format!("{volume:.2}")],
-            deadline,
-            16 * 1024,
-        )
-        .context("audio: set output volume")?;
+        self.output_wpctl(
+            output,
+            "set-volume",
+            &[&format!("{volume:.2}")],
+            "audio: set output volume",
+        )?
+        .ok_or_else(|| anyhow!("audio: selected output is unavailable"))?;
         Ok(())
     }
 }
 
 impl RealBackend {
-    fn output_sink_id(&self, output: &str) -> Result<Option<u32>> {
+    /// Runs `wpctl <command> <sink> <args>` on the sink for `output`, see `with_output_sink`.
+    /// Returns `None` when the output does not exist.
+    fn output_wpctl(
+        &mut self,
+        output: &str,
+        command: &str,
+        args: &[&str],
+        context: &'static str,
+    ) -> Result<Option<String>> {
         self.check_live()?;
-        let deadline = Instant::now() + VOLUME_TIMEOUT.min(command_timeout(&self.connection));
-        let text = run_command("wpctl", &["list", "audio", "sinks"], deadline, 256 * 1024)
-            .context("audio: list output devices")?;
-        output_sink_id(&text, output)
+        let limit = command_timeout(&self.connection);
+        let timeout = VOLUME_TIMEOUT.min(limit);
+        let overall_deadline = Instant::now() + (timeout * 2).min(limit);
+        let call_deadline = || (Instant::now() + timeout).min(overall_deadline);
+        with_output_sink(
+            &mut self.sink_ids,
+            output,
+            || {
+                run_command(
+                    "wpctl",
+                    &["list", "audio", "sinks"],
+                    call_deadline(),
+                    256 * 1024,
+                )
+                .context("audio: list output devices")
+            },
+            |sink| {
+                let mut argv = vec![command, sink];
+                argv.extend_from_slice(args);
+                run_command("wpctl", &argv, call_deadline(), 16 * 1024).context(context)
+            },
+        )
     }
 }
 
+/// Runs `apply` on the sink for `output` without listing all sinks on every call.
+/// The default output uses `@DEFAULT_AUDIO_SINK@` and a named output its cached node ID.
+/// After a cache miss or a failed attempt, `list` refreshes `sink_ids`, and `apply`
+/// runs once more with the listed ID, so a hotplugged or renumbered sink is found.
+/// Returns `None` when the listed sinks do not contain the output.
+fn with_output_sink<T>(
+    sink_ids: &mut HashMap<String, u32>,
+    output: &str,
+    list: impl FnOnce() -> Result<String>,
+    mut apply: impl FnMut(&str) -> Result<T>,
+) -> Result<Option<T>> {
+    if output.is_empty() {
+        if let Ok(value) = apply(DEFAULT_SINK) {
+            return Ok(Some(value));
+        }
+    } else if let Some(&id) = sink_ids.get(output)
+        && let Ok(value) = apply(&id.to_string())
+    {
+        return Ok(Some(value));
+    }
+    let text = list()?;
+    let (ids, default_id) = parse_output_sinks(&text)?;
+    *sink_ids = ids;
+    let id = if output.is_empty() {
+        default_id
+    } else {
+        sink_ids.get(output).copied()
+    };
+    id.map(|id| apply(&id.to_string())).transpose()
+}
+
+/// Maps each output sink name to its node ID and identifies the default output sink.
+/// The first matching sink wins on duplicate names or default markers.
+fn parse_output_sinks(list: &str) -> Result<(HashMap<String, u32>, Option<u32>)> {
+    let mut ids = HashMap::new();
+    let mut default_id = None;
+    for item in parse_audio_list(list)? {
+        if item.node.kind == NodeKind::Output {
+            if item.node.is_default && default_id.is_none() {
+                default_id = Some(item.id);
+            }
+            ids.entry(item.node.name).or_insert(item.id);
+        }
+    }
+    Ok((ids, default_id))
+}
+
+/// Maps each output sink name to its node ID. The first sink wins on duplicate names.
+fn output_sink_ids(list: &str) -> Result<HashMap<String, u32>> {
+    Ok(parse_output_sinks(list)?.0)
+}
+
+#[cfg(test)]
 fn output_sink_id(list: &str, output: &str) -> Result<Option<u32>> {
-    Ok(parse_audio_list(list)?
-        .into_iter()
-        .find(|item| {
-            item.node.kind == NodeKind::Output
-                && if output.is_empty() {
-                    item.node.is_default
-                } else {
-                    item.node.name == output
-                }
-        })
-        .map(|item| item.id))
+    let (ids, default_id) = parse_output_sinks(list)?;
+    Ok(if output.is_empty() {
+        default_id
+    } else {
+        ids.get(output).copied()
+    })
 }
 
 fn parse_output_volume(text: &str) -> Result<f32> {
@@ -1091,8 +1167,11 @@ pub(crate) fn capture_command(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    configure_child(&mut command);
+        .stderr(Stdio::piped())
+        // Own process group so OwnedChild can signal it. Unlike configure_child, this
+        // needs no pre_exec hook, so the standard library spawns with posix_spawn
+        // instead of forking the whole GPUI process. These helpers end before `deadline`.
+        .process_group(0);
     let mut child = OwnedChild(Some(
         command
             .spawn()
@@ -1423,7 +1502,121 @@ fn focus_with(
 
 #[cfg(test)]
 mod volume_tests {
-    use super::{output_sink_id, parse_output_volume};
+    use super::{
+        DEFAULT_SINK, output_sink_id, output_sink_ids, parse_output_volume, with_output_sink,
+    };
+    use anyhow::bail;
+    use std::collections::HashMap;
+
+    const SINKS: &str =
+        "34\tsink.hyperx\taudio/sink\t\n59\tsink.hdmi\taudio/sink\t*\n88\tinput\taudio/source\t\n";
+
+    /// Runs `with_output_sink` where only the sinks in `working` accept commands.
+    /// `list` is `None` when the test expects no sink listing.
+    fn run(
+        sink_ids: &mut HashMap<String, u32>,
+        output: &str,
+        list: Option<&str>,
+        working: &[&str],
+    ) -> (Option<String>, Vec<String>) {
+        let mut tried = Vec::new();
+        let result = with_output_sink(
+            sink_ids,
+            output,
+            || Ok(list.expect("unexpected sink listing").to_owned()),
+            |sink| {
+                tried.push(sink.to_owned());
+                if working.contains(&sink) {
+                    Ok(sink.to_owned())
+                } else {
+                    bail!("wpctl failed")
+                }
+            },
+        )
+        .unwrap();
+        (result, tried)
+    }
+
+    fn ids(entries: &[(&str, u32)]) -> HashMap<String, u32> {
+        entries
+            .iter()
+            .map(|(name, id)| ((*name).to_owned(), *id))
+            .collect()
+    }
+
+    #[test]
+    fn maps_only_output_sinks_to_their_ids() {
+        let list = format!("{SINKS}60\tsink.hyperx\taudio/sink\t\n");
+        assert_eq!(
+            output_sink_ids(&list).unwrap(),
+            ids(&[("sink.hyperx", 34), ("sink.hdmi", 59)])
+        );
+        assert!(output_sink_ids("malformed").is_err());
+    }
+
+    #[test]
+    fn uses_a_cached_sink_id_without_listing_sinks() {
+        let mut cache = ids(&[("sink.hyperx", 34)]);
+        let (result, tried) = run(&mut cache, "sink.hyperx", None, &["34"]);
+        assert_eq!(result.as_deref(), Some("34"));
+        assert_eq!(tried, ["34"]);
+    }
+
+    #[test]
+    fn retries_once_with_the_listed_id_when_a_cached_id_fails() {
+        let mut cache = ids(&[("sink.hyperx", 12)]);
+        let (result, tried) = run(&mut cache, "sink.hyperx", Some(SINKS), &["34"]);
+        assert_eq!(result.as_deref(), Some("34"));
+        assert_eq!(tried, ["12", "34"]);
+        assert_eq!(cache, ids(&[("sink.hyperx", 34), ("sink.hdmi", 59)]));
+
+        let mut cache = ids(&[("sink.usb", 12)]);
+        let (result, tried) = run(&mut cache, "sink.usb", Some(SINKS), &["34"]);
+        assert_eq!(result, None);
+        assert_eq!(tried, ["12"]);
+        assert!(!cache.contains_key("sink.usb"));
+
+        let mut cache = ids(&[("sink.hyperx", 34)]);
+        assert!(
+            with_output_sink(
+                &mut cache,
+                "sink.hyperx",
+                || Ok(SINKS.to_owned()),
+                |_| -> anyhow::Result<()> { bail!("wpctl failed") },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn lists_sinks_on_a_cache_miss() {
+        let mut cache = HashMap::new();
+        let (result, tried) = run(&mut cache, "sink.hyperx", Some(SINKS), &["34"]);
+        assert_eq!(result.as_deref(), Some("34"));
+        assert_eq!(tried, ["34"]);
+        assert_eq!(cache.get("sink.hyperx"), Some(&34));
+
+        let (result, tried) = run(&mut cache, "missing", Some(SINKS), &["34"]);
+        assert_eq!(result, None);
+        assert!(tried.is_empty());
+    }
+
+    #[test]
+    fn targets_the_default_sink_directly_and_falls_back_to_the_listing() {
+        let mut cache = HashMap::new();
+        let (result, tried) = run(&mut cache, "", None, &[DEFAULT_SINK]);
+        assert_eq!(result.as_deref(), Some(DEFAULT_SINK));
+        assert_eq!(tried, [DEFAULT_SINK]);
+
+        let (result, tried) = run(&mut cache, "", Some(SINKS), &["59"]);
+        assert_eq!(result.as_deref(), Some("59"));
+        assert_eq!(tried, [DEFAULT_SINK, "59"]);
+
+        let no_default = "34\tsink.hyperx\taudio/sink\t\n";
+        let (result, tried) = run(&mut cache, "", Some(no_default), &["34"]);
+        assert_eq!(result, None);
+        assert_eq!(tried, [DEFAULT_SINK]);
+    }
 
     #[test]
     fn selects_only_the_configured_sink_or_the_current_default() {

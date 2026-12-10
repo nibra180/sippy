@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    ops::Range,
     rc::Rc,
     sync::{
         Arc,
@@ -10,9 +11,10 @@ use std::{
 
 use chrono::{DateTime, Datelike, Local, Utc};
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Empty, Entity, FocusHandle, Focusable, Hsla,
+    AnyElement, App, Bounds, Context, Div, ElementId, Empty, Entity, FocusHandle, Focusable, Hsla,
     KeyDownEvent, Keystroke, Modifiers, MouseButton, Pixels, ScrollHandle, SharedString, Stateful,
-    Subscription, Task, Timer, Window, canvas, div, img, prelude::*, px, relative,
+    Subscription, Task, UniformListScrollHandle, Window, canvas, div, prelude::*, px, relative,
+    uniform_list,
 };
 
 use crate::{
@@ -145,23 +147,24 @@ pub struct Workspace {
     session: Arc<SessionHandle>,
     settings_store: Option<Store>,
     settings_error: String,
-    snapshot: Snapshot,
+    snapshot: Arc<Snapshot>,
     focus: FocusHandle,
     active: View,
     dial: Entity<TextInput>,
     search: Entity<TextInput>,
     contact_name: Entity<TextInput>,
     contact_uri: Entity<TextInput>,
-    account: Vec<Entity<TextInput>>,
+    account: [Entity<TextInput>; 5],
     account_secure: bool,
     account_dirty: bool,
     account_cursor: usize,
+    filtered_contacts: Vec<usize>,
     contact_cursor: usize,
     history_cursor: usize,
     audio_field: usize,
     audio_cursors: [usize; 3],
-    contact_scroll: ScrollHandle,
-    history_scroll: ScrollHandle,
+    contact_scroll: UniformListScrollHandle,
+    history_scroll: UniformListScrollHandle,
     audio_scroll: [ScrollHandle; 3],
     adding_contact: bool,
     keypad_open: bool,
@@ -183,7 +186,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let snapshot = session.snapshot();
+        let snapshot = session.shared_snapshot();
         let dial = cx.new(|cx| {
             TextInput::new(
                 "Number or SIP address",
@@ -206,13 +209,9 @@ impl Workspace {
             "Defaults to user",
             "Leave blank to keep saved password",
         ];
-        let account: Vec<_> = placeholders
-            .iter()
-            .enumerate()
-            .map(|(i, placeholder)| {
-                cx.new(|cx| TextInput::new(*placeholder, MAX_FIELD_LENGTH, i == 4, cx).on_card())
-            })
-            .collect();
+        let account: [Entity<TextInput>; 5] = std::array::from_fn(|i| {
+            cx.new(|cx| TextInput::new(placeholders[i], MAX_FIELD_LENGTH, i == 4, cx).on_card())
+        });
         let mut subscriptions = Vec::new();
         for (field, input) in [
             (Field::Dial, &dial),
@@ -249,18 +248,33 @@ impl Workspace {
             })
             .unwrap_or(true)
         });
+        let watch_session = session.clone();
+        let mut seen = snapshot.revision;
+        let mut running = snapshot.running;
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(100)).await;
-                if this
-                    .update(cx, |this, cx| {
+                if interrupted.load(Ordering::Relaxed) || !running {
+                    let _ = this.update(cx, |this, cx| {
                         this.refresh(cx);
-                        if interrupted.load(Ordering::Relaxed) || !this.snapshot.running {
-                            cx.quit();
-                        }
-                    })
-                    .is_err()
-                {
+                        cx.quit();
+                    });
+                    break;
+                }
+                let next_revision = watch_session.wait_for_revision(seen).await;
+                let Ok(done) = this.update(cx, |this, cx| {
+                    this.refresh(cx);
+                    running = this.snapshot.running;
+                    let stop =
+                        interrupted.load(Ordering::Relaxed) || !running || next_revision == seen;
+                    if stop {
+                        cx.quit();
+                    }
+                    seen = this.snapshot.revision;
+                    stop
+                }) else {
+                    break;
+                };
+                if done {
                     break;
                 }
             }
@@ -280,12 +294,13 @@ impl Workspace {
             account_secure: false,
             account_dirty: false,
             account_cursor: 0,
+            filtered_contacts: Vec::new(),
             contact_cursor: 0,
             history_cursor: 0,
             audio_field: 0,
             audio_cursors: [0; 3],
-            contact_scroll: ScrollHandle::new(),
-            history_scroll: ScrollHandle::new(),
+            contact_scroll: UniformListScrollHandle::new(),
+            history_scroll: UniformListScrollHandle::new(),
             audio_scroll: std::array::from_fn(|_| ScrollHandle::new()),
             adding_contact: false,
             keypad_open: false,
@@ -300,6 +315,7 @@ impl Workspace {
         };
         this.sync_account(cx);
         this.sync_audio(cx, None);
+        this.rebuild_filtered_contacts(cx);
         this.dispatch(Action::WatchOutputVolume(true), cx);
         this.focus_default(window, cx);
         this
@@ -415,18 +431,16 @@ impl Workspace {
             .iter()
             .zip([&a.server, &a.username, &a.domain, &a.login])
         {
-            input.update(cx, |input, cx| input.set_value_silent(value.clone(), cx));
+            input.update(cx, |input, cx| input.set_value_silent(value, cx));
         }
         self.account_secure = a.secure;
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let next = self.session.snapshot();
-        if next.revision == self.snapshot.revision
-            && next.now.timestamp() == self.snapshot.now.timestamp()
-        {
+        if self.session.revision() == self.snapshot.revision {
             return;
         }
+        let next = self.session.shared_snapshot();
         let old = std::mem::replace(&mut self.snapshot, next);
         // Older snapshots may still be published while the worker sets earlier values.
         match self.volume_request {
@@ -435,7 +449,7 @@ impl Workspace {
                     && old.audio_config.output == self.snapshot.audio_config.output
                     && self.snapshot.output_volume.is_some() =>
             {
-                self.snapshot.output_volume = Some(volume)
+                Arc::make_mut(&mut self.snapshot).output_volume = Some(volume);
             }
             _ => self.volume_request = None,
         }
@@ -447,13 +461,20 @@ impl Workspace {
                 .position(|entry| history_identity(entry, selected))
                 .unwrap_or(0);
         }
-        if !self.account_dirty {
+        if !self.account_dirty && old.account != self.snapshot.account {
             self.sync_account(cx);
         }
-        self.sync_audio(cx, Some(&old));
+        if old.audio_nodes != self.snapshot.audio_nodes
+            || old.audio_config != self.snapshot.audio_config
+        {
+            self.sync_audio(cx, Some(old.as_ref()));
+        }
+        if old.contacts != self.snapshot.contacts {
+            self.rebuild_filtered_contacts(cx);
+        }
         self.contact_cursor = self
             .contact_cursor
-            .min(self.contacts(cx).len().saturating_sub(1));
+            .min(self.filtered_contacts.len().saturating_sub(1));
         self.history_cursor = self
             .history_cursor
             .min(self.snapshot.history.len().saturating_sub(1));
@@ -504,8 +525,17 @@ impl Workspace {
         cx.notify();
     }
 
-    fn contacts(&self, cx: &App) -> Vec<Contact> {
-        domain::filter_contacts(&self.snapshot.contacts, self.search.read(cx).value())
+    fn rebuild_filtered_contacts(&mut self, cx: &App) {
+        self.filtered_contacts =
+            domain::filter_contact_indices(&self.snapshot.contacts, self.search.read(cx).value());
+    }
+
+    #[cfg(test)]
+    fn contacts(&self, _cx: &App) -> Vec<Contact> {
+        self.filtered_contacts
+            .iter()
+            .filter_map(|&i| self.snapshot.contacts.get(i).cloned())
+            .collect()
     }
 
     /// Opens a view and moves the focus like a click on its entry in the navigation.
@@ -583,6 +613,7 @@ impl Workspace {
                 }
                 if field == Field::Search {
                     self.contact_cursor = 0;
+                    self.rebuild_filtered_contacts(cx);
                 }
             }
             InputEvent::Escape => {
@@ -651,21 +682,18 @@ impl Workspace {
     }
 
     fn save_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let values: Vec<_> = self
-            .account
-            .iter()
-            .map(|input| input.read(cx).value().to_owned())
-            .collect();
+        let [server, username, domain, login, password] =
+            std::array::from_fn(|i| self.account[i].read(cx).value().to_owned());
         self.account[4].update(cx, |input, cx| input.set_value_silent("", cx));
         self.account_dirty = false;
         window.focus(&self.focus);
         self.dispatch(
             Action::SaveAccount(AccountCredentials {
-                server: values[0].trim().into(),
-                username: values[1].trim().into(),
-                domain: values[2].trim().into(),
-                login: values[3].trim().into(),
-                password: values[4].clone(),
+                server: server.trim().into(),
+                username: username.trim().into(),
+                domain: domain.trim().into(),
+                login: login.trim().into(),
+                password,
                 secure: Some(self.account_secure),
             }),
             cx,
@@ -753,15 +781,8 @@ impl Workspace {
         }
     }
 
-    fn sippy_figure(&self, size: f32) -> AnyElement {
-        img(sippy_asset(&self.snapshot.state, self.snapshot.running))
-            .debug_selector(|| "sippy-figure".into())
-            .size(px(size))
-            .flex_shrink_0()
-            .into_any_element()
-    }
-
     fn compact_header(&self, cx: &Context<Self>) -> AnyElement {
+        let p = palette(cx);
         div()
             .debug_selector(|| "sippy-compact-header".into())
             .flex()
@@ -769,13 +790,13 @@ impl Workspace {
             .items_center()
             .gap(px(8.))
             .px(px(PAD))
-            .py(px(4.))
-            .child(self.sippy_figure(48.))
+            .py(px(8.))
+            .child(ui::icon(icons::PHONE, 18., p.accent))
             .child(
                 div()
                     .debug_selector(|| "sippy-name".into())
                     .type_(type_::LG)
-                    .text_color(palette(cx).text)
+                    .text_color(p.text)
                     .child("Sippy"),
             )
             .into_any_element()
@@ -799,11 +820,21 @@ impl Workspace {
                 .p(px(GAP))
                 .child(
                     div()
+                        .debug_selector(|| "sippy-brand".into())
                         .flex()
+                        .flex_row()
                         .items_center()
+                        .gap(px(8.))
                         .px(px(10.))
-                        .py(px(PAD))
-                        .child(self.sippy_figure(64.)),
+                        .py(px(10.))
+                        .child(ui::icon(icons::PHONE, 18., p.accent))
+                        .child(
+                            div()
+                                .debug_selector(|| "sippy-name".into())
+                                .type_(type_::LG)
+                                .text_color(p.text)
+                                .child("Sippy"),
+                        ),
                 )
         };
         navigation
@@ -910,7 +941,7 @@ impl Workspace {
                 this.dial.update(cx, |input, cx| input.delete_backward(cx));
             }),
         );
-        // The footer and the mascot show the registration. Only a failure has a reason worth reading.
+        // The footer shows the registration status. Only a failure has a reason worth reading.
         let failed = state.registration == RegistrationState::Failed;
         div()
             .flex()
@@ -1245,8 +1276,8 @@ impl Workspace {
                 )
                 .into_any_element();
         }
-        let contacts = self.contacts(cx);
-        let empty = contacts.is_empty();
+        let count = self.filtered_contacts.len();
+        let empty = count == 0;
         let mut pane = column().child(
             div()
                 .flex()
@@ -1275,79 +1306,91 @@ impl Workspace {
             pane = pane.child(ui::empty(p, tr(cx, "No matching contacts.")));
         }
         pane.child(
-            div()
-                .id("contact-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.contact_scroll)
-                .children(contacts.into_iter().enumerate().map(|(i, contact)| {
-                    let named = !contact.name.trim().is_empty();
-                    let name = if named {
-                        domain::clamp_text(&contact.name, MAX_CONTACT_NAME)
-                    } else {
-                        domain::clamp_text(&contact.uri, MAX_FIELD_LENGTH)
-                    };
-                    let uri = domain::clamp_text(&contact.uri, MAX_FIELD_LENGTH);
-                    let dial_uri = contact.uri.clone();
-                    let remove_uri = contact.uri.clone();
-                    row(p, ("contact", i), self.contact_cursor == i)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().truncate().child(name))
-                                .when(named, |text| {
-                                    text.child(
+            uniform_list(
+                "contact-list",
+                count,
+                cx.processor(|this, range: Range<usize>, _window, cx| {
+                    let p = palette(cx);
+                    range
+                        .filter_map(|i| {
+                            let &index = this.filtered_contacts.get(i)?;
+                            let contact = this.snapshot.contacts.get(index)?;
+                            let named = !contact.name.trim().is_empty();
+                            let name = if named {
+                                domain::clamp_text(&contact.name, MAX_CONTACT_NAME)
+                            } else {
+                                domain::clamp_text(&contact.uri, MAX_FIELD_LENGTH)
+                            };
+                            let uri = domain::clamp_text(&contact.uri, MAX_FIELD_LENGTH);
+                            let dial_uri = contact.uri.clone();
+                            let remove_uri = contact.uri.clone();
+                            Some(
+                                row(p, ("contact", i), this.contact_cursor == i)
+                                    .w_full()
+                                    .child(
                                         div()
-                                            .truncate()
-                                            .type_(type_::XS)
-                                            .text_color(p.muted)
-                                            .child(uri),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().truncate().child(name))
+                                            .when(named, |text| {
+                                                text.child(
+                                                    div()
+                                                        .truncate()
+                                                        .type_(type_::XS)
+                                                        .text_color(p.muted)
+                                                        .child(uri),
+                                                )
+                                            }),
                                     )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .child(
-                                    icon_button(
-                                        p,
-                                        format!("contact-dial-{i}").into(),
-                                        icons::PHONE,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.dispatch(Action::Dial(dial_uri.clone()), cx)
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    icon_button(
-                                        p,
-                                        format!("contact-remove-{i}").into(),
-                                        icons::TRASH,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.dispatch(
-                                                Action::RemoveContact(remove_uri.clone()),
-                                                cx,
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .child(
+                                                icon_button(
+                                                    p,
+                                                    ("contact-dial", i),
+                                                    || format!("contact-dial-{i}"),
+                                                    icons::PHONE,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.dispatch(
+                                                        Action::Dial(dial_uri.clone()),
+                                                        cx,
+                                                    )
+                                                })),
                                             )
-                                        },
-                                    )),
-                                ),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.contact_cursor = i;
-                            window.focus(&this.focus);
-                            cx.notify();
-                        }))
-                })),
+                                            .child(
+                                                icon_button(
+                                                    p,
+                                                    ("contact-remove", i),
+                                                    || format!("contact-remove-{i}"),
+                                                    icons::TRASH,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.dispatch(
+                                                        Action::RemoveContact(remove_uri.clone()),
+                                                        cx,
+                                                    )
+                                                })),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.contact_cursor = i;
+                                        window.focus(&this.focus);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .track_scroll(self.contact_scroll.clone()),
         )
         .into_any_element()
     }
@@ -1548,8 +1591,8 @@ impl Workspace {
             return;
         }
         let volume = steps.clamp(0, VOLUME_STEPS) as f32 / VOLUME_STEPS as f32;
-        // Snapshots arrive by polling; repeated keys must step from the chosen value.
-        self.snapshot.output_volume = Some(volume);
+        // Snapshots arrive asynchronously; repeated inputs must step from the chosen value.
+        Arc::make_mut(&mut self.snapshot).output_volume = Some(volume);
         self.dispatch(Action::SetOutputVolume(volume), cx);
         self.volume_request = self
             .dispatch_error
@@ -1628,64 +1671,86 @@ impl Workspace {
                 ),
             );
         }
+        let count = self.snapshot.history.len();
         pane.child(
-            div()
-                .id("history-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.history_scroll)
-                .children(self.snapshot.history.iter().enumerate().map(|(i, call)| {
-                    let target = call.target.clone();
-                    let peer = if call.peer.is_empty() {
-                        &call.target
-                    } else {
-                        &call.peer
-                    };
-                    let missed = call.outcome == CallOutcome::Missed;
-                    let (glyph, glyph_color) = match (missed, call.direction) {
-                        (true, _) => (icons::PHONE_MISSED, p.bad),
-                        (_, CallDirection::Incoming) => (icons::PHONE_INCOMING, p.muted),
-                        _ => (icons::PHONE_OUTGOING, p.muted),
-                    };
-                    row(p, ("history", i), self.history_cursor == i)
-                        .child(ui::icon(glyph, 16., glyph_color))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().truncate().child(domain::clamp_text(
-                                    peer,
-                                    domain::MAX_PEER_DISPLAY_LENGTH,
-                                )))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .type_(type_::XS)
-                                        .text_color(p.muted)
-                                        .child(history_time(cx, call.ended_at, self.snapshot.now)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_color(if missed { p.bad } else { p.muted })
-                                .child(history_result(cx, call)),
-                        )
-                        .child(
-                            icon_button(p, format!("history-dial-{i}").into(), icons::PHONE)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.dispatch(Action::Dial(target.clone()), cx)
-                                })),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.history_cursor = i;
-                            window.focus(&this.focus);
-                            cx.notify();
-                        }))
-                })),
+            uniform_list(
+                "history-list",
+                count,
+                cx.processor(|this, range: Range<usize>, _window, cx| {
+                    let p = palette(cx);
+                    range
+                        .filter_map(|i| {
+                            let call = this.snapshot.history.get(i)?;
+                            let target = call.target.clone();
+                            let peer = if call.peer.is_empty() {
+                                &call.target
+                            } else {
+                                &call.peer
+                            };
+                            let missed = call.outcome == CallOutcome::Missed;
+                            let (glyph, glyph_color) = match (missed, call.direction) {
+                                (true, _) => (icons::PHONE_MISSED, p.bad),
+                                (_, CallDirection::Incoming) => (icons::PHONE_INCOMING, p.muted),
+                                _ => (icons::PHONE_OUTGOING, p.muted),
+                            };
+                            Some(
+                                row(p, ("history", i), this.history_cursor == i)
+                                    .w_full()
+                                    .child(ui::icon(glyph, 16., glyph_color))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().truncate().child(domain::clamp_text(
+                                                peer,
+                                                domain::MAX_PEER_DISPLAY_LENGTH,
+                                            )))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .type_(type_::XS)
+                                                    .text_color(p.muted)
+                                                    .child(history_time(
+                                                        cx,
+                                                        call.ended_at,
+                                                        this.snapshot.now,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_color(if missed { p.bad } else { p.muted })
+                                            .child(history_result(cx, call)),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            p,
+                                            ("history-dial", i),
+                                            || format!("history-dial-{i}"),
+                                            icons::PHONE,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.dispatch(Action::Dial(target.clone()), cx)
+                                            }),
+                                        ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.history_cursor = i;
+                                        window.focus(&this.focus);
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .flex_1()
+            .min_h_0()
+            .track_scroll(self.history_scroll.clone()),
         )
         .into_any_element()
     }
@@ -1961,10 +2026,10 @@ fn round_base(
         _ => bg.blend(p.press),
     };
     let id: SharedString = id.into();
-    let selector = id.to_string();
+    let selector = id.clone();
     let circle = div()
         .id(id)
-        .debug_selector(move || selector)
+        .debug_selector(move || selector.to_string())
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -2011,9 +2076,13 @@ fn keypad_grid(
                 .on_click(cx.listener(move |this, _, window, cx| press(this, digit, window, cx)))
         }))
 }
-fn icon_button(p: &Palette, id: SharedString, glyph: &'static str) -> Stateful<Div> {
-    let selector = id.to_string();
-    ui::icon_btn(p, id, glyph, true).debug_selector(move || selector)
+fn icon_button(
+    p: &Palette,
+    id: impl Into<ElementId>,
+    selector: impl FnOnce() -> String,
+    glyph: &'static str,
+) -> Stateful<Div> {
+    ui::icon_btn(p, id, glyph, true).debug_selector(selector)
 }
 fn labeled(cx: &App, button: impl IntoElement, label: &'static str) -> Div {
     div()
@@ -2155,18 +2224,6 @@ fn display_peer(cx: &App, peer: &str) -> String {
         tr(cx, "Unknown peer").into()
     } else {
         domain::clamp_text(peer, domain::MAX_PEER_DISPLAY_LENGTH)
-    }
-}
-fn sippy_asset(state: &domain::State, running: bool) -> &'static str {
-    if state.call_state != CallState::Idle {
-        "sippy/on-call.svg"
-    } else if !running || !(state.registered || state.registration == RegistrationState::Registered)
-    {
-        "sippy/not-registered.svg"
-    } else if state.dnd {
-        "sippy/dnd.svg"
-    } else {
-        "sippy/ready.svg"
     }
 }
 fn short_registration(snapshot: &Snapshot) -> &'static str {

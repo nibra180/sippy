@@ -168,10 +168,9 @@ impl TextInput {
     }
 
     /// Synchronize a snapshot without turning the account form into a user edit.
-    pub fn set_value_silent(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
-        let value = value.into();
-        if self.editor.text != value.as_ref() {
-            self.editor.set_value(&value);
+    pub fn set_value_silent(&mut self, value: &str, cx: &mut Context<Self>) {
+        if self.editor.text != value {
+            self.editor.set_value(value);
             self.is_selecting = false;
             cx.notify();
         }
@@ -452,9 +451,12 @@ impl Element for TextElement {
             let style = window.text_style();
             // Only this display string reaches the text shaper, including during preedit.
             let display: SharedString = if editor.text.is_empty() {
-                crate::settings::tr(cx, &input.placeholder)
-                    .to_owned()
-                    .into()
+                let translated = crate::settings::tr(cx, &input.placeholder);
+                if translated == input.placeholder.as_str() {
+                    input.placeholder.clone()
+                } else {
+                    translated.to_owned().into()
+                }
             } else {
                 editor.display_text(input.secret).into()
             };
@@ -470,15 +472,19 @@ impl Element for TextElement {
                 underline: None,
                 strikethrough: None,
             };
-            let runs = if let Some(marked) = &editor.marked {
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            let line = if let Some(marked) = &editor.marked {
                 let start = editor.byte_to_display(marked.start, input.secret);
                 let end = editor.byte_to_display(marked.end, input.secret);
-                vec![
-                    TextRun {
+                let mut runs = Vec::with_capacity(3);
+                if start > 0 {
+                    runs.push(TextRun {
                         len: start,
                         ..run.clone()
-                    },
-                    TextRun {
+                    });
+                }
+                if end > start {
+                    runs.push(TextRun {
                         len: end - start,
                         underline: Some(UnderlineStyle {
                             color: Some(palette(cx).accent),
@@ -486,24 +492,22 @@ impl Element for TextElement {
                             wavy: false,
                         }),
                         ..run.clone()
-                    },
-                    TextRun {
+                    });
+                }
+                if display.len() > end {
+                    runs.push(TextRun {
                         len: display.len() - end,
                         ..run
-                    },
-                ]
-                .into_iter()
-                .filter(|run| run.len > 0)
-                .collect::<Vec<_>>()
+                    });
+                }
+                window
+                    .text_system()
+                    .shape_line(display, font_size, &runs, None)
             } else {
-                vec![run]
+                window
+                    .text_system()
+                    .shape_line(display, font_size, &[run], None)
             };
-            let line = window.text_system().shape_line(
-                display,
-                style.font_size.to_pixels(window.rem_size()),
-                &runs,
-                None,
-            );
             let cursor_x = line.x_for_index(editor.byte_to_display(editor.head, input.secret));
             let content_width = if editor.text.is_empty() {
                 px(0.)
